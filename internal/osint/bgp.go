@@ -149,6 +149,7 @@ func ClassifyNetworkOrg(orgName string) string {
 		"linode", "akamai", "vultr", "contabo", "scalaxy", "choopa",
 		"m247", "datapacket", "colocation", "colo ", "microsoft", "oracle",
 		"alibaba", "tencent", "google llc", "cloudflare", "fastly",
+		"dmzhost", "host24", "srv limited", "techoff", "3nt", "cloud-network",
 	}
 	for _, kw := range dcKeywords {
 		if strings.Contains(s, kw) {

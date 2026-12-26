@@ -61,7 +61,7 @@ func TestTracerPivotsDatacenterIPThroughInternetDBAndCrtSh(t *testing.T) {
 
 	ripeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "abuse") {
-			_, _ = w.Write([]byte(`{"data":{"abuse_contacts":{"email":"noc@hosting.example"}}}`))
+			_, _ = w.Write([]byte(`{"data":{"abuse_contacts":["noc@hosting.example"]}}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"data":{"prefix":"198.51.100.0/24","asns":["64512"]}}`))
@@ -111,5 +111,67 @@ func TestTracerPivotsDatacenterIPThroughInternetDBAndCrtSh(t *testing.T) {
 	}
 	if len(rep.CTSubdomains) != 3 {
 		t.Fatalf("expected 3 CT subdomains, got %v", rep.CTSubdomains)
+	}
+	if rep.RIPEAbuseEmail != "noc@hosting.example" {
+		t.Fatalf("expected RIPE abuse email noc@hosting.example, got %q", rep.RIPEAbuseEmail)
+	}
+}
+
+func TestTracerFlagsFreemailAbuseMultiCountryAndCrossASNClusters(t *testing.T) {
+	rdapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"handle":"NET-BP","name":"BULLET-HOST-AD","country":"AD","entities":[{"vcardArray":["vcard",[["fn",{},"text","ABUSE DEP"],["email",{},"text","bulletabuse@gmail.com"]]]}]}`))
+	}))
+	defer rdapSrv.Close()
+
+	ripeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "abuse") {
+			_, _ = w.Write([]byte(`{"data":{"abuse_contacts":["bulletabuse@gmail.com"]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"prefix":"198.51.100.0/24","asns":["64513"]}}`))
+	}))
+	defer ripeSrv.Close()
+
+	idbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer idbSrv.Close()
+
+	tr := NewTracer()
+	tr.rdapBase = rdapSrv.URL + "/"
+	tr.ripeBase = ripeSrv.URL + "/"
+	tr.internetDBURL = idbSrv.URL + "/"
+	tr.rdnsLookup = nil
+	tr.bgp.cache["198.51.100.50"] = ASNInfo{ASN: "AS64513", Country: "BG", OrgName: "DMZHOST - EXAMPLE SRV LIMITED, GB", NetworkClass: "datacenter"}
+
+	rep, err := tr.Trace(context.Background(), "198.51.100.50", TraceOptions{SkipCT: true})
+	if err != nil {
+		t.Fatalf("trace: %v", err)
+	}
+	want := map[string]bool{"multi_country_arbitrage": false, "freemail_abuse_contact": false}
+	for _, a := range rep.Anomalies {
+		if _, ok := want[a]; ok {
+			want[a] = true
+		}
+	}
+	for k, ok := range want {
+		if !ok {
+			t.Fatalf("missing expected anomaly %q in %v", k, rep.Anomalies)
+		}
+	}
+
+	// Cross-ASN clustering: two distinct ASNs sharing CLOUD-NETWORK-* RDAP netname prefix
+	clusters := ClusterTraces([]TraceReport{
+		{TargetIP: "198.51.100.1", BGP: ASNInfo{ASN: "AS64501"}, RDAP: &RDAPSummary{Name: "CLOUD-NETWORK-DE", AbuseEmails: []string{"abuse@ops.example"}}},
+		{TargetIP: "203.0.113.2", BGP: ASNInfo{ASN: "AS64502"}, RDAP: &RDAPSummary{Name: "CLOUD-NETWORK-US", AbuseEmails: []string{"abuse@ops.example"}}},
+	})
+	foundCross := false
+	for _, c := range clusters {
+		if c.CrossASN && c.AnchorType == "rdap_netname_prefix" && c.Anchor == "cloud-network" {
+			foundCross = true
+		}
+	}
+	if !foundCross {
+		t.Fatalf("expected cross-ASN rdap_netname_prefix cluster, got %+v", clusters)
 	}
 }

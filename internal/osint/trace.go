@@ -55,7 +55,7 @@ type TraceReport struct {
 	RIPEPrefix       string             `json:"ripe_prefix,omitempty"`
 	RIPEAbuseEmail   string             `json:"ripe_abuse_email,omitempty"`
 	RDAP             *RDAPSummary       `json:"rdap,omitempty"`
-	Anomalies        []string           `json:"anomalies,omitempty"` // geo_drift | leased_subnet_candidate | proxy_ports_exposed
+	Anomalies        []string           `json:"anomalies,omitempty"` // geo_drift | multi_country_arbitrage | freemail_abuse_contact | leased_subnet_candidate | proxy_ports_or_tags_exposed
 	DeepPivotSkipped string             `json:"deep_pivot_skipped,omitempty"`
 	ReverseDNS       []string           `json:"reverse_dns,omitempty"`
 	InternetDB       *InternetDBSummary `json:"internetdb,omitempty"`
@@ -145,16 +145,41 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 		rep.Warnings = append(rep.Warnings, "rdap: "+err.Error())
 	}
 
-	// Cross-check BGP vs. RDAP for geo-drift and leased-subnet proxy signals.
+	// Cross-check BGP vs. RDAP for geo-drift, multi-country arbitrage, leased subnets, and freemail abuse contacts.
+	countries := make(map[string]struct{})
+	if c := strings.ToUpper(strings.TrimSpace(rep.BGP.Country)); len(c) == 2 {
+		countries[c] = struct{}{}
+	}
+	if c := extractTrailingCountryCode(rep.BGP.OrgName); c != "" {
+		countries[c] = struct{}{}
+	}
 	if rep.RDAP != nil {
-		if rep.RDAP.Country != "" && rep.BGP.Country != "" &&
-			!strings.EqualFold(rep.RDAP.Country, rep.BGP.Country) {
-			rep.Anomalies = append(rep.Anomalies, "geo_drift")
+		if c := strings.ToUpper(strings.TrimSpace(rep.RDAP.Country)); len(c) == 2 {
+			countries[c] = struct{}{}
 		}
 		rdapClass := ClassifyNetworkOrg(rep.RDAP.OrgName + " " + rep.RDAP.Name)
 		if (rdapClass == "residential_isp" && rep.BGP.NetworkClass == "datacenter") ||
 			(rdapClass == "datacenter" && rep.BGP.NetworkClass == "residential_isp") {
 			rep.Anomalies = append(rep.Anomalies, "leased_subnet_candidate")
+		}
+	}
+	if len(countries) >= 3 {
+		rep.Anomalies = append(rep.Anomalies, "multi_country_arbitrage", "geo_drift")
+	} else if len(countries) == 2 {
+		rep.Anomalies = append(rep.Anomalies, "geo_drift")
+	}
+
+	var allAbuseEmails []string
+	if rep.RIPEAbuseEmail != "" {
+		allAbuseEmails = append(allAbuseEmails, rep.RIPEAbuseEmail)
+	}
+	if rep.RDAP != nil {
+		allAbuseEmails = append(allAbuseEmails, rep.RDAP.AbuseEmails...)
+	}
+	for _, em := range allAbuseEmails {
+		if isFreemailAddress(em) {
+			rep.Anomalies = append(rep.Anomalies, "freemail_abuse_contact")
+			break
 		}
 	}
 
@@ -281,16 +306,20 @@ func (t *Tracer) fetchRIPENetworkInfo(ctx context.Context, ip string) (string, [
 func (t *Tracer) fetchRIPEAbuse(ctx context.Context, ip string) (string, error) {
 	var body struct {
 		Data struct {
-			AbuseContacts struct {
-				Email string `json:"email"`
-			} `json:"abuse_contacts"`
+			AbuseContacts []string `json:"abuse_contacts"`
 		} `json:"data"`
 	}
 	u := t.ripeBase + "abuse-contact-finder/data.json?resource=" + url.QueryEscape(ip)
 	if err := t.fetchJSON(ctx, u, &body); err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(body.Data.AbuseContacts.Email), nil
+	for _, c := range body.Data.AbuseContacts {
+		c = strings.TrimSpace(strings.ToLower(c))
+		if c != "" {
+			return c, nil
+		}
+	}
+	return "", nil
 }
 
 func (t *Tracer) fetchRDAP(ctx context.Context, ip string) (*RDAPSummary, error) {
@@ -500,4 +529,153 @@ func isSafeDomain(d string) bool {
 		}
 	}
 	return true
+}
+
+func extractTrailingCountryCode(org string) string {
+	org = strings.TrimSpace(org)
+	if len(org) < 4 {
+		return ""
+	}
+	idx := strings.LastIndex(org, ",")
+	if idx < 0 {
+		return ""
+	}
+	cc := strings.ToUpper(strings.TrimSpace(org[idx+1:]))
+	if len(cc) == 2 && cc[0] >= 'A' && cc[0] <= 'Z' && cc[1] >= 'A' && cc[1] <= 'Z' {
+		return cc
+	}
+	return ""
+}
+
+func isFreemailAddress(email string) bool {
+	at := strings.LastIndex(email, "@")
+	if at < 0 {
+		return false
+	}
+	dom := strings.ToLower(strings.TrimSpace(email[at+1:]))
+	for _, f := range []string{
+		"gmail.com", "googlemail.com", "proton.me", "protonmail.com",
+		"yandex.ru", "yandex.com", "mail.ru", "outlook.com", "hotmail.com",
+		"yahoo.com", "tutanota.com", "tuta.io",
+	} {
+		if dom == f {
+			return true
+		}
+	}
+	return false
+}
+
+// InfraCluster links multiple traced IPs across distinct ASNs via shared RDAP/abuse/domain anchors.
+type InfraCluster struct {
+	AnchorType string   `json:"anchor_type"` // abuse_email | rdap_netname_prefix | rdap_org | operator_domain | asn
+	Anchor     string   `json:"anchor"`
+	IPs        []string `json:"ips"`
+	ASNs       []string `json:"asns,omitempty"`
+	CrossASN   bool     `json:"cross_asn"`
+}
+
+// ClusterTraces identifies shared infrastructure anchors across multiple TraceReports,
+// surfacing cross-ASN operators (e.g. identical abuse contact or RDAP netname family across two ASNs).
+func ClusterTraces(reports []TraceReport) []InfraCluster {
+	type bucket struct {
+		anchorType string
+		anchor     string
+		ips        map[string]struct{}
+		asns       map[string]struct{}
+	}
+	buckets := make(map[string]*bucket)
+	add := func(kind, anchor, ip, asn string) {
+		anchor = strings.TrimSpace(strings.ToLower(anchor))
+		if anchor == "" {
+			return
+		}
+		key := kind + ":" + anchor
+		b := buckets[key]
+		if b == nil {
+			b = &bucket{
+				anchorType: kind,
+				anchor:     anchor,
+				ips:        make(map[string]struct{}),
+				asns:       make(map[string]struct{}),
+			}
+			buckets[key] = b
+		}
+		b.ips[ip] = struct{}{}
+		if asn != "" {
+			b.asns[asn] = struct{}{}
+		}
+	}
+
+	for _, r := range reports {
+		if r.BGP.ASN != "" {
+			add("asn", r.BGP.ASN, r.TargetIP, r.BGP.ASN)
+		}
+		if r.RIPEAbuseEmail != "" {
+			add("abuse_email", r.RIPEAbuseEmail, r.TargetIP, r.BGP.ASN)
+		}
+		if r.RDAP != nil {
+			for _, em := range r.RDAP.AbuseEmails {
+				add("abuse_email", em, r.TargetIP, r.BGP.ASN)
+			}
+			if pref := normalizeNetNamePrefix(r.RDAP.Name); pref != "" {
+				add("rdap_netname_prefix", pref, r.TargetIP, r.BGP.ASN)
+			}
+		}
+		for _, dom := range r.OperatorDomains {
+			add("operator_domain", dom, r.TargetIP, r.BGP.ASN)
+		}
+	}
+
+	var out []InfraCluster
+	for _, b := range buckets {
+		if len(b.ips) < 2 {
+			continue
+		}
+		ips := make([]string, 0, len(b.ips))
+		for ip := range b.ips {
+			ips = append(ips, ip)
+		}
+		sort.Strings(ips)
+		asns := make([]string, 0, len(b.asns))
+		for a := range b.asns {
+			asns = append(asns, a)
+		}
+		sort.Strings(asns)
+		out = append(out, InfraCluster{
+			AnchorType: b.anchorType,
+			Anchor:     b.anchor,
+			IPs:        ips,
+			ASNs:       asns,
+			CrossASN:   len(asns) >= 2,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CrossASN != out[j].CrossASN {
+			return out[i].CrossASN
+		}
+		if len(out[i].IPs) != len(out[j].IPs) {
+			return len(out[i].IPs) > len(out[j].IPs)
+		}
+		return out[i].Anchor < out[j].Anchor
+	})
+	return out
+}
+
+// normalizeNetNamePrefix strips trailing 2-letter region/country suffixes (e.g. "CLOUD-NETWORK-DE" -> "cloud-network").
+func normalizeNetNamePrefix(name string) string {
+	s := strings.ToLower(strings.TrimSpace(name))
+	if len(s) < 6 {
+		return ""
+	}
+	parts := strings.Split(s, "-")
+	if len(parts) >= 2 {
+		last := parts[len(parts)-1]
+		if len(last) == 2 && last[0] >= 'a' && last[0] <= 'z' && last[1] >= 'a' && last[1] <= 'z' {
+			pref := strings.Join(parts[:len(parts)-1], "-")
+			if len(pref) >= 5 {
+				return pref
+			}
+		}
+	}
+	return ""
 }

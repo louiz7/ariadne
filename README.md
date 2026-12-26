@@ -91,19 +91,21 @@ When bots, scrapers, or exploit scanners hit a website, they rarely show their r
 Public Unicast IP (Datacenter / Scanner / Leaked Header IP)
    │
    ├─► Stage 1: Network & Ownership Coherency
-   │     • Team Cymru BGP DNS (announcing ASN, country)
+   │     • Team Cymru BGP DNS (announcing ASN, prefix country, ASN org country)
    │     • RIPEstat (prefix, authoritative abuse contact)
-   │     • RDAP (registry org, netname, registration date)
-   │     └─► Flags geo_drift & leased_subnet_candidate mismatches
+   │     • RDAP (registry org, netname, country, abuse emails, registration date)
+   │     └─► Flags geo_drift, multi_country_arbitrage (3+ countries),
+   │         freemail_abuse_contact (e.g. @gmail.com), & leased_subnet_candidate
    │
    ├─► Ethics Gate
    │     • residential_isp / mobile ──► STOP (aggregate by ASN/pool only)
    │     • datacenter / proxy / leaked server ──► continue to Stage 2
    │
-   └─► Stage 2: Passive Infrastructure Pivoting (0 packets to target IP)
+   └─► Stage 2: Passive Infrastructure Pivoting & Cross-ASN Clustering (0 packets to target IP)
          • Shodan InternetDB (pre-indexed ports, hostnames, proxy/vpn tags, CPEs)
          • Passive rDNS + generic cloud/ISP zone filtering
          • crt.sh Certificate Transparency pivot on operator domains (SANs & sister hosts)
+         • Multi-IP ClusterTraces (--ips): links distinct ASNs via shared abuse email or RDAP netname family
          └─► Role classification: proxy_gateway_candidate | operator_infra_candidate | datacenter_host
 ```
 
@@ -119,6 +121,7 @@ Public Unicast IP (Datacenter / Scanner / Leaked Header IP)
 | 6 | **Raw-IP Referer Fabrication** | Automated scans sending raw IPv4/IPv6 literals in the `Referer` header (e.g. `http://198.51.100.10/`) when hitting domain virtual hosts | `raw_ip_referer` anomaly flag in `ComputeJA4H` + passive `ExtractLeakedIPs` pivot | High-confidence non-human signal; combine with strict `Host` allowlisting at edge |
 | 7 | **GraphQL & OpenAPI Schema Reconnaissance** | Systematic permutations (`/graphql`, `/api/graphql`, `/graphql/api`, `/api/gql`, `/openapi.json`, `/swagger.json`, `/server-status`) from `l9scan`/`zgrab`/custom scanners | `api_graphql_recon` taxonomy + JA4/JA4H clustering across scanner campaigns | Keep internal schemas/debug endpoints off public listeners; verify edge `404` posture |
 | 8 | **Malformed HTTP & Broken-Regex Scraper Probes** | Empty request lines, raw header fragments (`Accept: */*`), or unescaped HTML snippets accidentally sent as URL paths by regex-based link extractors | Strict `ReadHeaderTimeout`, `MaxHeaderBytes`, `sanitizePath`, and fail-closed `400`/`404` handling | Enforce tight header/read timeouts at both reverse proxy and Go `http.Server` |
+| 9 | **Bulletproof / Leased-Subnet Multi-Country Arbitrage** | Scanner or proxy-fallback IPs spanning 3+ countries across BGP prefix, ASN org, and RDAP registry, using freemail (`@gmail.com`) abuse contacts or identical RDAP netname families across separate ASNs | `multi_country_arbitrage`, `freemail_abuse_contact`, and multi-IP **Cross-ASN Clustering** (`ariadne trace --ips`) linking separate ASNs via shared RDAP netname prefixes or abuse contacts | Cluster and block/report at the RDAP maintainer or prefix level instead of chasing individual IPs |
 
 ### 7. Quickstart & CLI Reference
 
@@ -138,9 +141,9 @@ ARIADNE_IP_HASH_SALT="$(openssl rand -hex 32)" \
 # 2) Analyze recorded telemetry (pool size, UA overlaps, carousels, passive /24 ASN, cost model)
 ./ariadne analyze --input capture.jsonl --enrich-asn
 
-# 3) Trace a public datacenter / leaked server IP passively
+# 3) Trace a single public IP or cluster multiple IPs across ASNs passively
 ./ariadne trace --ip 198.51.100.10
-./ariadne trace --ip 198.51.100.10 --json
+./ariadne trace --ips 198.51.100.10,203.0.113.20 --json
 ```
 
 ### 8. Repository Architecture
