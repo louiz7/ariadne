@@ -58,22 +58,29 @@ type TraceReport struct {
 	Anomalies        []string           `json:"anomalies,omitempty"` // geo_drift | multi_country_arbitrage | freemail_abuse_contact | leased_subnet_candidate | proxy_ports_or_tags_exposed
 	DeepPivotSkipped string             `json:"deep_pivot_skipped,omitempty"`
 	ReverseDNS       []string           `json:"reverse_dns,omitempty"`
-	InternetDB       *InternetDBSummary `json:"internetdb,omitempty"`
-	OperatorDomains  []string           `json:"operator_domains,omitempty"`
-	CTSubdomains     []string           `json:"ct_subdomains,omitempty"`
-	SourcesQueried   []string           `json:"sources_queried"`
-	Warnings         []string           `json:"warnings,omitempty"`
+	InternetDB        *InternetDBSummary `json:"internetdb,omitempty"`
+	ASNFootprint      *ASNFootprint      `json:"asn_footprint,omitempty"`
+	PeeringDB         *PeeringDBInfo     `json:"peeringdb,omitempty"`
+	CorporateEntities []CorporateEntity  `json:"corporate_entities,omitempty"`
+	RegistryHints     []string           `json:"registry_hints,omitempty"`
+	OperatorDomains   []string           `json:"operator_domains,omitempty"`
+	CTSubdomains      []string           `json:"ct_subdomains,omitempty"`
+	SourcesQueried    []string           `json:"sources_queried"`
+	Warnings          []string           `json:"warnings,omitempty"`
 }
 
 // Tracer performs strictly passive multi-source OSINT attribution for an IP address.
 type Tracer struct {
-	httpClient    *http.Client
-	bgp           *BGPResolver
-	rdnsLookup    func(ctx context.Context, ip string) ([]string, error)
-	rdapBase      string
-	ripeBase      string
-	internetDBURL string
-	crtshBase     string
+	httpClient         *http.Client
+	bgp                *BGPResolver
+	rdnsLookup         func(ctx context.Context, ip string) ([]string, error)
+	rdapBase           string
+	ripeBase           string
+	internetDBURL      string
+	crtshBase          string
+	peeringDBBase      string
+	gleifBase          string
+	companiesHouseBase string
 }
 
 // NewTracer creates a passive Tracer wired to public, API-key-free OSINT endpoints.
@@ -82,12 +89,15 @@ func NewTracer() *Tracer {
 		httpClient: &http.Client{
 			Timeout: traceHTTPTimeout,
 		},
-		bgp:           NewBGPResolver(),
-		rdnsLookup:    net.DefaultResolver.LookupAddr,
-		rdapBase:      "https://rdap.org/ip/",
-		ripeBase:      "https://stat.ripe.net/data/",
-		internetDBURL: "https://internetdb.shodan.io/",
-		crtshBase:     "https://crt.sh/",
+		bgp:                NewBGPResolver(),
+		rdnsLookup:         net.DefaultResolver.LookupAddr,
+		rdapBase:           "https://rdap.org/ip/",
+		ripeBase:           "https://stat.ripe.net/data/",
+		internetDBURL:      "https://internetdb.shodan.io/",
+		crtshBase:          "https://crt.sh/",
+		peeringDBBase:      "https://www.peeringdb.com/api/",
+		gleifBase:          "https://api.gleif.org/api/v1/",
+		companiesHouseBase: "https://api.company-information.service.gov.uk/",
 	}
 }
 
@@ -250,6 +260,54 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 		sort.Strings(rep.CTSubdomains)
 		if len(rep.CTSubdomains) > opts.MaxCTDomains {
 			rep.CTSubdomains = rep.CTSubdomains[:opts.MaxCTDomains]
+		}
+	}
+
+	// Stage 2D: ASN Footprint (announced prefixes + upstream transit providers), PeeringDB & Corporate Registries
+	if rep.BGP.ASN != "" {
+		if fp, err := t.fetchASNFootprint(ctx, rep.BGP.ASN); err == nil && fp != nil {
+			rep.SourcesQueried = append(rep.SourcesQueried, "ripestat-asn-footprint")
+			rep.ASNFootprint = fp
+			hasHighRisk := false
+			for _, a := range rep.Anomalies {
+				if a == "freemail_abuse_contact" || a == "multi_country_arbitrage" {
+					hasHighRisk = true
+					break
+				}
+			}
+			if hasHighRisk && fp.AnnouncedPrefixCount > 0 && fp.AnnouncedPrefixCount <= 5 && len(fp.Upstreams) <= 3 {
+				rep.Anomalies = append(rep.Anomalies, "tiny_isolated_asn")
+			}
+		}
+		if pdb, err := t.fetchPeeringDB(ctx, rep.BGP.ASN); err == nil && pdb != nil {
+			rep.SourcesQueried = append(rep.SourcesQueried, "peeringdb")
+			rep.PeeringDB = pdb
+		}
+	}
+
+	rdapOrg, rdapCountry := "", ""
+	if rep.RDAP != nil {
+		rdapOrg = rep.RDAP.OrgName
+		rdapCountry = rep.RDAP.Country
+	}
+	for i, cand := range extractCorporateCandidates(rep.BGP.OrgName, rdapOrg) {
+		if i >= 2 {
+			break
+		}
+		if gleifHits, err := t.fetchGLEIF(ctx, cand); err == nil && len(gleifHits) > 0 {
+			if i == 0 {
+				rep.SourcesQueried = append(rep.SourcesQueried, "gleif-lei")
+			}
+			rep.CorporateEntities = append(rep.CorporateEntities, gleifHits...)
+		}
+		if looksLikeUKCompany(cand, rep.BGP.OrgName, rdapCountry) {
+			if chEnt, err := t.fetchUKCompaniesHouse(ctx, cand); err == nil && chEnt != nil {
+				rep.SourcesQueried = append(rep.SourcesQueried, "uk-companies-house")
+				rep.CorporateEntities = append(rep.CorporateEntities, *chEnt)
+			} else {
+				rep.RegistryHints = append(rep.RegistryHints,
+					"UK Companies House: https://find-and-update.company-information.service.gov.uk/search?q="+url.QueryEscape(cand))
+			}
 		}
 	}
 

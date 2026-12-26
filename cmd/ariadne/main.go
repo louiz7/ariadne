@@ -293,6 +293,42 @@ func runTrace(args []string) error {
 			fmt.Printf("InternetDB:     ports=%v | tags=%v | hostnames=%v | vulns=%d\n",
 				rep.InternetDB.Ports, rep.InternetDB.Tags, rep.InternetDB.Hostnames, rep.InternetDB.VulnCount)
 		}
+		if rep.ASNFootprint != nil {
+			fmt.Printf("ASN Footprint:  %d announced prefix(es), %d downstream(s)\n",
+				rep.ASNFootprint.AnnouncedPrefixCount, rep.ASNFootprint.DownstreamCount)
+			if len(rep.ASNFootprint.SamplePrefixes) > 0 {
+				fmt.Printf("  Prefixes:     %s\n", strings.Join(rep.ASNFootprint.SamplePrefixes, ", "))
+			}
+			if len(rep.ASNFootprint.Upstreams) > 0 {
+				fmt.Printf("  Upstreams:\n")
+				for _, u := range rep.ASNFootprint.Upstreams {
+					fmt.Printf("    - %s (power=%d) %s\n", u.ASN, u.Power, u.OrgName)
+				}
+			}
+		}
+		if rep.PeeringDB != nil {
+			fmt.Printf("PeeringDB:      %s | type=%s | policy=%s | %s\n",
+				rep.PeeringDB.Name, rep.PeeringDB.InfoType, rep.PeeringDB.PolicyGeneral, rep.PeeringDB.Website)
+		}
+		if len(rep.CorporateEntities) > 0 {
+			fmt.Printf("Corporate Registry Matches:\n")
+			for _, ce := range rep.CorporateEntities {
+				fmt.Printf("  - [%s] %s | jur=%s | status=%s | reg=%s | %s\n",
+					ce.Source, ce.LegalName, ce.Jurisdiction, ce.Status, ce.RegistrationID, ce.PublicRecordURL)
+				if len(ce.Officers) > 0 {
+					fmt.Printf("      Officers: %s\n", strings.Join(ce.Officers, "; "))
+				}
+				if len(ce.PSCs) > 0 {
+					fmt.Printf("      PSCs:     %s\n", strings.Join(ce.PSCs, "; "))
+				}
+			}
+		}
+		if len(rep.RegistryHints) > 0 {
+			fmt.Printf("Public Registry Lookups:\n")
+			for _, h := range rep.RegistryHints {
+				fmt.Printf("  - %s\n", h)
+			}
+		}
 		if len(rep.OperatorDomains) > 0 {
 			fmt.Printf("Operator Domains: %s\n", strings.Join(rep.OperatorDomains, ", "))
 		}

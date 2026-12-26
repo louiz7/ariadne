@@ -101,12 +101,15 @@ Public Unicast IP (Datacenter / Scanner / Leaked Header IP)
    │     • residential_isp / mobile ──► STOP (aggregate by ASN/pool only)
    │     • datacenter / proxy / leaked server ──► continue to Stage 2
    │
-   └─► Stage 2: Passive Infrastructure Pivoting & Cross-ASN Clustering (0 packets to target IP)
+   └─► Stage 2: Passive Infrastructure, Upstream & Corporate Pivoting (0 packets to target IP)
          • Shodan InternetDB (pre-indexed ports, hostnames, proxy/vpn tags, CPEs)
-         • Passive rDNS + generic cloud/ISP zone filtering
-         • crt.sh Certificate Transparency pivot on operator domains (SANs & sister hosts)
+         • RIPEstat ASN Footprint (all announced prefixes + upstream transit providers)
+         • PeeringDB (official operator website, network type, peering policy)
+         • Public Corporate Registries: GLEIF LEI (free, no key) + optional UK Companies House
+           (via ARIADNE_COMPANIES_HOUSE_API_KEY for public officers/directors & PSCs)
+         • Passive rDNS + generic cloud/ISP zone filtering + crt.sh Certificate Transparency pivot
          • Multi-IP ClusterTraces (--ips): links distinct ASNs via shared abuse email or RDAP netname family
-         └─► Role classification: proxy_gateway_candidate | operator_infra_candidate | datacenter_host
+         └─► Flags tiny_isolated_asn & classifies: proxy_gateway_candidate | operator_infra_candidate | datacenter_host
 ```
 
 ### 6. Observed Attack Vectors & Attribution Catalog
@@ -142,6 +145,7 @@ ARIADNE_IP_HASH_SALT="$(openssl rand -hex 32)" \
 ./ariadne analyze --input capture.jsonl --enrich-asn
 
 # 3) Trace a single public IP or cluster multiple IPs across ASNs passively
+#    (set optional ARIADNE_COMPANIES_HOUSE_API_KEY to also fetch UK directors & PSCs)
 ./ariadne trace --ip 198.51.100.10
 ./ariadne trace --ips 198.51.100.10,203.0.113.20 --json
 ```
@@ -157,6 +161,7 @@ internal/osint/botverify.go       Verified crawler CIDRs + optional FCrDNS verif
 internal/osint/bgp.go             Passive Team Cymru DNS ASN resolver + org classifier
 internal/osint/pool.go            Birthday-paradox pool estimator, UA overlaps, UA carousels, cost matrix
 internal/osint/trace.go           Multi-stage passive base-attribution tracer (RDAP/RIPEstat/InternetDB/crt.sh)
+internal/osint/corporate.go       ASN upstream/prefix footprint, PeeringDB, GLEIF LEI & UK Companies House pivot
 internal/telemetry/logger.go      Privacy-preserving JSONL writer (HMAC hash + /24 /48 prefix + leaked prefixes)
 internal/server/server.go         Hardened net/http sensor with explicit proxy trust & caps
 ```
