@@ -4,7 +4,29 @@
 
 > Named after Ariadne's thread, which traces paths through the Labyrinth.
 
-## Why Ariadne?
+## What Does Ariadne Do? (In Plain English)
+
+When bots, scrapers, or exploit scanners hit a website, they usually hide behind thousands of rotating proxy IPs and fake browser or crawler names (for example, pretending to be Chrome or Meta's official crawler). Looking at a single IP address rarely tells you who is actually running the campaign.
+
+**Ariadne is a single lightweight Go binary with three jobs:**
+
+1. **`ariadne serve` — Catch & Fingerprint Bots Safely (The Sensor)**
+   - Runs a tiny, zero-storage HTML "labyrinth" on a path that `/robots.txt` explicitly forbids. Real users never visit it, and verified search/social bots (Google, Bing, Meta, OpenAI, Anthropic, Apple) are politely turned away with a `410 Gone` response.
+   - Aggressive scrapers that ignore `robots.txt` wander into an infinite synthetic maze generated on the fly (0 bytes stored on disk or in a database).
+   - While they crawl — or probe for leaked secrets like `/.env`, `/.git/config`, `/.anthropic/config.json`, or `/mcp` — Ariadne silently records *how* they connect: their TLS handshake fingerprint (`JA4`), HTTP header order (`JA4H`), fake User-Agent tricks, and any server IPs accidentally leaked inside proxy headers (`X-Forwarded-For`, `Forwarded`, `Referer`).
+   - Privacy-first by default: raw visitor IPs are not stored; only a salted hash and a `/24` network prefix are written to disk.
+
+2. **`ariadne analyze` — Unmask the Proxy Pool & Estimate Costs (The Analyzer)**
+   - Reads the recorded log file and answers the practical questions: *How big is their proxy pool? Are they using home/mobile residential proxies or cheap servers? What is this costing them?*
+   - Detects when two completely different User-Agents (for example, a fake "Meta bot" and a rotating Windows Chrome scraper) share the exact same underlying proxy IPs — proving both belong to the same operator.
+   - Flags single IPs that cycle through dozens of fake browser identities ("UA carousels") or outdated scraper lists (like 2010 Nokia Symbian phones).
+
+3. **`ariadne trace` — Trace Raw Server IPs Back Toward the Operator (The Passive Tracer)**
+   - Give it a datacenter IP, scanner IP, or an IP leaked inside a proxy header, and Ariadne automatically pivots across **public, passive databases** (Team Cymru BGP, RIPEstat, RDAP, Shodan InternetDB, reverse DNS, and `crt.sh` Certificate Transparency logs) — **without sending a single packet back to the target**.
+   - Flags anomalies like leased proxy subnets (`geo_drift`), exposed proxy ports (`1080`, `3128`, `8080`), and related operator domains/subdomains.
+   - Includes a built-in **ethics gate**: if an IP belongs to a consumer home ISP or mobile carrier, deep host pivoting stops automatically.
+
+## Technical Highlights
 
 Most open-source crawler tarpits stop at generating synthetic text. In practice, modern automated scrapers rotate through massive residential P2P proxy pools and routinely spoof legitimate crawler User-Agents (for example, wrapping `(compatible; meta-externalagent/1.1)` inside desktop Chrome/Firefox/Edge headers) to bypass WAF rules.
 
