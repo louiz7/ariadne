@@ -70,6 +70,30 @@ func TestAnalyzeJSONLDetectsUAOverlapAndCosts(t *testing.T) {
 	}
 }
 
+func TestAnalyzeJSONLDetectsSingleIPUACarousel(t *testing.T) {
+	events := []telemetry.Event{
+		{IPHash: "cccc3333cccc3333", IPPrefix: "198.51.100.0/24", UserAgent: "UA-1", ProbeCategory: "cms_rce_probe"},
+		{IPHash: "cccc3333cccc3333", IPPrefix: "198.51.100.0/24", UserAgent: "UA-2", ProbeCategory: "cms_rce_probe"},
+		{IPHash: "cccc3333cccc3333", IPPrefix: "198.51.100.0/24", UserAgent: "UA-3", ProbeCategory: "secret_harvest"},
+	}
+	var sb strings.Builder
+	for _, e := range events {
+		b, _ := json.Marshal(e)
+		sb.Write(b)
+		sb.WriteByte('\n')
+	}
+	rep, err := AnalyzeJSONL(context.Background(), strings.NewReader(sb.String()), false)
+	if err != nil {
+		t.Fatalf("analyze: %v", err)
+	}
+	if len(rep.UACarouselIPs) != 1 || rep.UACarouselIPs[0].DistinctUAs != 3 {
+		t.Fatalf("expected 1 UA carousel IP with 3 distinct UAs, got %+v", rep.UACarouselIPs)
+	}
+	if rep.ProbeCategoryCounts["cms_rce_probe"] != 2 || rep.ProbeCategoryCounts["secret_harvest"] != 1 {
+		t.Fatalf("unexpected probe category counts: %+v", rep.ProbeCategoryCounts)
+	}
+}
+
 func TestClassifyNetworkOrg(t *testing.T) {
 	if got := ClassifyNetworkOrg("Mega Cable, S.A. de C.V."); got != "residential_isp" {
 		t.Fatalf("expected residential_isp, got %q", got)

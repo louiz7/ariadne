@@ -22,6 +22,21 @@ Ariadne combines a zero-storage deterministic HTML labyrinth with **passive netw
 5. **Hardened Anti-Amplification Guardrails:**
    Explicit `http.Server` timeouts, `MaxHeaderBytes`, `MaxBytesReader`, explicit `--trusted-proxies` CIDR validation for `X-Forwarded-For`, per-IP burst limits (`429`), cross-site ballast blocking, and opt-in depth-tiered ballast bounded by per-minute and 24-hour global byte budgets.
 
+## Observed Attack Vectors & Attribution Mechanisms
+
+Ariadne's detection and attribution rules are built around real-world automated traffic patterns observed against public HTTPS origins:
+
+| # | Attack Vector / TTP | Observable Signal in Wild Traffic | Passive Attribution in Ariadne | Defensive Response |
+|---|---|---|---|---|
+| 1 | **Hybrid Bot UA Spoofing** (WAF-bypass impersonation of Meta, OpenAI, Anthropic, Google) | Rotating desktop UAs wrapped with bot tokens, e.g. `Mozilla/5.0 ... Chrome/159 ... (compatible; meta-externalagent/1.1)` ignoring `robots.txt` | `hybrid_browser_bot_ua` + official CIDR/FCrDNS verification (`verified_bot` vs. `spoofed_bot`) + **Cross-UA IP Overlap Graph** proving shared exit nodes with non-bot scraper threads | Evict verified bots cleanly (`410 Gone`), isolate and tag spoofers (`spoofed_bot`) without leaking WAF rules |
+| 2 | **Global P2P Residential Proxy Rotation** (with DC fallback) | 100% per-request IP rotation across global consumer FTTH/mobile ISPs (80–90%) mixed with cheap datacenter exit nodes (10–20%) | **Birthday-Paradox Pool-Size Estimator** (`EstimatePoolSize`) + passive Team Cymru `/24` BGP/ASN classification (`residential_isp` / `mobile` / `datacenter`) + JA4 clustering across thousands of IPs | Avoid naive per-IP DB write amplification; use stateless routing + global per-minute/daily byte caps |
+| 3 | **AI Agent & MCP Credential Harvesting** | Targeted probes for `/.anthropic/config.json`, `/.config/anthropic/credentials/default.json`, `/.env.openai`, `/.env.anthropic`, `/.env.ollama`, `/.mcp.json`, `/mcp`, `/api/mcp` | Automatic `ai_mcp_probe` + `secret_harvest` taxonomy tagging paired with JA4/JA4H and ASN origin | Return clean `404` with strict security headers; never expose local agent/MCP configs inside web roots |
+| 4 | **Single-IP UA Carousel & Stale Scraper Libraries** | One static scanner IP rotating 3–30+ distinct UAs per session, including archaic entries (`Symbian/3; Series60/5.2 NokiaC6-01`, `MSIE 6/7`) from outdated `fake-useragent` lists | **Single-IP UA Carousel Detector** (`ua_carousel_ips` for `>=3` distinct UAs per `ip_hash`) + `stale_scraper_ua_list` signal | Attribute the full multi-UA campaign to a single operator/ASN and enforce per-IP burst limits (`429`) |
+| 5 | **Malformed Synthetic Browser UAs on Unsolicited POSTs** | Mass `POST /`, `/login`, `/admin`, `/dashboard` probes sending synthetic Chrome UAs missing `AppleWebKit/537.36` or missing `Sec-Fetch-*` / `Accept-Language` headers over HTTPS | `malformed_browser_ua`, `browser_ua_missing_sec_fetch`, `browser_ua_missing_accept_language` + `unsolicited_post_probe` classification | Bound request bodies (`MaxBytesReader`), enforce origin/CSRF checks, reject unsolicited POSTs cheaply |
+| 6 | **Raw-IP Referer Fabrication** | Automated scans sending raw IPv4/IPv6 literals in the `Referer` header (e.g. `http://198.51.100.10/`) when hitting domain virtual hosts | `raw_ip_referer` anomaly flag in `ComputeJA4H` | High-confidence non-human signal; combine with strict `Host` allowlisting at edge |
+| 7 | **GraphQL & OpenAPI Schema Reconnaissance** | Systematic permutations (`/graphql`, `/api/graphql`, `/graphql/api`, `/api/gql`, `/openapi.json`, `/swagger.json`, `/server-status`) from `l9scan`/`zgrab`/custom scanners | `api_graphql_recon` taxonomy + JA4/JA4H clustering across scanner campaigns | Keep internal schemas/debug endpoints off public listeners; verify edge `404` posture |
+| 8 | **Malformed HTTP & Broken-Regex Scraper Probes** | Empty request lines, raw header fragments (`Accept: */*`), or unescaped HTML snippets accidentally sent as URL paths by regex-based link extractors | Strict `ReadHeaderTimeout`, `MaxHeaderBytes`, `sanitizePath`, and fail-closed `400`/`404` handling | Enforce tight header/read timeouts at both reverse proxy and Go `http.Server` |
+
 ## Quickstart
 
 Requires Go 1.24+ (zero third-party dependencies).

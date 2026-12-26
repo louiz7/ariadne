@@ -165,11 +165,30 @@ func runAnalyze(args []string) error {
 			fmt.Printf("  %-18s %d\n", k, v)
 		}
 	}
+	if len(rep.ProbeCategoryCounts) > 0 {
+		fmt.Printf("\nProbe Categories:\n")
+		for k, v := range rep.ProbeCategoryCounts {
+			fmt.Printf("  %-22s %d\n", k, v)
+		}
+	}
+	if len(rep.SpoofSignalCounts) > 0 {
+		fmt.Printf("\nSpoof & Anomaly Signals:\n")
+		for k, v := range rep.SpoofSignalCounts {
+			fmt.Printf("  %-32s %d\n", k, v)
+		}
+	}
 	if len(rep.UAOverlaps) > 0 {
 		fmt.Printf("\nCross-UA IP Overlaps (shared exit nodes across distinct UA families):\n")
 		for _, ov := range rep.UAOverlaps {
 			fmt.Printf("  %s <-> %s : %d shared IPs (%d vs %d)\n",
 				ov.FamilyA, ov.FamilyB, ov.SharedIPs, ov.FamilyAIPs, ov.FamilyBIPs)
+		}
+	}
+	if len(rep.UACarouselIPs) > 0 {
+		fmt.Printf("\nSingle-IP UA Carousels (single exit IP rotating >=3 User-Agents):\n")
+		for _, c := range rep.UACarouselIPs {
+			fmt.Printf("  %s (%s) : %d distinct UAs across %d hits\n",
+				c.IPHash, c.IPPrefix, c.DistinctUAs, c.Hits)
 		}
 	}
 	if len(rep.NetworkClassCounts) > 0 {

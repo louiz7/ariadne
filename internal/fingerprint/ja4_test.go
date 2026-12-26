@@ -127,3 +127,42 @@ func TestComputeJA4HDetectsHybridBotSpoofing(t *testing.T) {
 		t.Fatalf("unexpected JA4H prefix: %q", fp.JA4H)
 	}
 }
+
+func TestComputeJA4HDetectsMalformedStaleUAAndRawIPReferer(t *testing.T) {
+	// Malformed synthetic Chrome UA (missing AppleWebKit) + raw IP Referer + AI/MCP probe path
+	req := httptest.NewRequest(http.MethodPost, "https://example.test/.anthropic/config.json", nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/141.0.0.0")
+	req.Header.Set("Referer", "http://198.51.100.42/")
+	fp := ComputeJA4H(req, ClientHelloInfo{})
+	if fp.ProbeCategory != "ai_mcp_probe" {
+		t.Fatalf("expected ai_mcp_probe, got %q", fp.ProbeCategory)
+	}
+	wantSigs := map[string]bool{"malformed_browser_ua": false, "raw_ip_referer": false}
+	for _, s := range fp.SpoofSignals {
+		if _, ok := wantSigs[s]; ok {
+			wantSigs[s] = true
+		}
+	}
+	for k, ok := range wantSigs {
+		if !ok {
+			t.Fatalf("missing expected signal %q in %v", k, fp.SpoofSignals)
+		}
+	}
+
+	// Archaic Symbian UA from stale fake-useragent list
+	reqOld := httptest.NewRequest(http.MethodGet, "https://example.test/.git/config", nil)
+	reqOld.Header.Set("User-Agent", "Mozilla/5.0 (Symbian/3; Series60/5.2 NokiaC6-01/011.010)")
+	fpOld := ComputeJA4H(reqOld, ClientHelloInfo{})
+	if fpOld.ProbeCategory != "secret_harvest" {
+		t.Fatalf("expected secret_harvest, got %q", fpOld.ProbeCategory)
+	}
+	foundStale := false
+	for _, s := range fpOld.SpoofSignals {
+		if s == "stale_scraper_ua_list" {
+			foundStale = true
+		}
+	}
+	if !foundStale {
+		t.Fatalf("expected stale_scraper_ua_list, got %v", fpOld.SpoofSignals)
+	}
+}

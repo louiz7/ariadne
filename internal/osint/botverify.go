@@ -84,6 +84,26 @@ func NewDefaultBotVerifier(enableFCrDNS bool) *BotVerifier {
 				prefixes:   mustPrefixes("17.0.0.0/8"),
 				rdnsSuffix: []string{".applebot.apple.com."},
 			},
+			{
+				// Published OpenAI crawler ranges (verify periodically against openai.com/gptbot.json).
+				name:     "gptbot",
+				prefixes: mustPrefixes("74.7.224.0/19", "20.171.206.0/24", "20.171.207.0/24", "52.230.152.0/24"),
+			},
+			{
+				// Published OpenAI SearchBot ranges (verify periodically against openai.com/searchbot.json).
+				name:     "oai-searchbot",
+				prefixes: mustPrefixes("74.7.175.0/24", "74.7.241.0/24", "51.8.102.0/24"),
+			},
+			{
+				// Published Anthropic ClaudeBot range (AS399358).
+				name:     "claudebot",
+				prefixes: mustPrefixes("216.73.216.0/21"),
+			},
+			{
+				// Published PerplexityBot range (verify periodically against perplexity.ai/perplexitybot.json).
+				name:     "perplexitybot",
+				prefixes: mustPrefixes("18.97.9.0/24", "18.97.14.80/28"),
+			},
 		},
 	}
 }

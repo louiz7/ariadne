@@ -29,10 +29,11 @@ type Event struct {
 	JA4H         string    `json:"ja4h,omitempty"`
 	TLSVersion   string    `json:"tls_version,omitempty"`
 	ALPN         string    `json:"alpn,omitempty"`
-	ClaimedBot   string    `json:"claimed_bot,omitempty"`
-	BotStatus    string    `json:"bot_status,omitempty"` // verified_bot | spoofed_bot | unverified
-	SpoofSignals []string  `json:"spoof_signals,omitempty"`
-	Action       string    `json:"action"` // labyrinth | evicted_410 | rate_limited_429 | robots
+	ClaimedBot    string    `json:"claimed_bot,omitempty"`
+	BotStatus     string    `json:"bot_status,omitempty"` // verified_bot | spoofed_bot | unverified
+	ProbeCategory string    `json:"probe_category,omitempty"`
+	SpoofSignals  []string  `json:"spoof_signals,omitempty"`
+	Action        string    `json:"action"` // labyrinth | evicted_410 | rate_limited_429 | probe_404
 }
 
 // Logger writes bounded, privacy-preserving JSONL telemetry records.

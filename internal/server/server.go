@@ -148,7 +148,34 @@ func (s *Sensor) handleRobots(w http.ResponseWriter, r *http.Request) {
 
 func (s *Sensor) handleRoot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
+		// Passively observe automated probes (e.g. /.env, /.anthropic/config.json, /mcp, /graphql)
+		// while returning a clean 404 Not Found with strict security headers.
+		now := s.nowFn().UTC()
+		clientIP := s.resolveClientIP(r)
+		var tlsInfo fingerprint.ClientHelloInfo
+		if conn, ok := r.Context().Value(connCtxKey{}).(net.Conn); ok {
+			tlsInfo = fingerprint.ExtractClientHello(conn)
+		}
+		httpFP := fingerprint.ComputeJA4H(r, tlsInfo)
+		botStatus := s.verifier.Classify(r.Context(), clientIP, httpFP.ClaimedBot, httpFP.SpoofSignals)
+		setSecurityHeaders(w)
 		http.NotFound(w, r)
+		s.emit(clientIP, telemetry.Event{
+			Timestamp:     now,
+			Method:        r.Method,
+			Path:          truncatePath(r.URL.Path),
+			Status:        http.StatusNotFound,
+			UserAgent:     truncateUA(r.UserAgent()),
+			JA4:           tlsInfo.JA4,
+			JA4H:          httpFP.JA4H,
+			TLSVersion:    tlsInfo.TLSVersion,
+			ALPN:          tlsInfo.ALPN,
+			ClaimedBot:    httpFP.ClaimedBot,
+			BotStatus:     string(botStatus),
+			ProbeCategory: fingerprint.ClassifyProbeCategory(r.Method, r.URL.Path, s.cfg.BasePath),
+			SpoofSignals:  httpFP.SpoofSignals,
+			Action:        "probe_404",
+		})
 		return
 	}
 	setSecurityHeaders(w)
@@ -177,6 +204,7 @@ func (s *Sensor) handleLabyrinth(w http.ResponseWriter, r *http.Request) {
 	httpFP := fingerprint.ComputeJA4H(r, tlsInfo)
 	botStatus := s.verifier.Classify(r.Context(), clientIP, httpFP.ClaimedBot, httpFP.SpoofSignals)
 
+	probeCat := fingerprint.ClassifyProbeCategory(r.Method, r.URL.Path, s.cfg.BasePath)
 	setSecurityHeaders(w)
 
 	// Verified official crawlers (e.g. genuine Meta AS32934 / Googlebot / Bingbot) are cleanly
@@ -184,19 +212,20 @@ func (s *Sensor) handleLabyrinth(w http.ResponseWriter, r *http.Request) {
 	if botStatus == osint.BotStatusVerified {
 		w.WriteHeader(http.StatusGone)
 		s.emit(clientIP, telemetry.Event{
-			Timestamp:    now,
-			Method:       r.Method,
-			Path:         truncatePath(r.URL.Path),
-			Status:       http.StatusGone,
-			UserAgent:    truncateUA(r.UserAgent()),
-			JA4:          tlsInfo.JA4,
-			JA4H:         httpFP.JA4H,
-			TLSVersion:   tlsInfo.TLSVersion,
-			ALPN:         tlsInfo.ALPN,
-			ClaimedBot:   httpFP.ClaimedBot,
-			BotStatus:    string(botStatus),
-			SpoofSignals: httpFP.SpoofSignals,
-			Action:       "evicted_410",
+			Timestamp:     now,
+			Method:        r.Method,
+			Path:          truncatePath(r.URL.Path),
+			Status:        http.StatusGone,
+			UserAgent:     truncateUA(r.UserAgent()),
+			JA4:           tlsInfo.JA4,
+			JA4H:          httpFP.JA4H,
+			TLSVersion:    tlsInfo.TLSVersion,
+			ALPN:          tlsInfo.ALPN,
+			ClaimedBot:    httpFP.ClaimedBot,
+			BotStatus:     string(botStatus),
+			ProbeCategory: probeCat,
+			SpoofSignals:  httpFP.SpoofSignals,
+			Action:        "evicted_410",
 		})
 		return
 	}
@@ -205,19 +234,20 @@ func (s *Sensor) handleLabyrinth(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "60")
 		w.WriteHeader(http.StatusTooManyRequests)
 		s.emit(clientIP, telemetry.Event{
-			Timestamp:    now,
-			Method:       r.Method,
-			Path:         truncatePath(r.URL.Path),
-			Status:       http.StatusTooManyRequests,
-			UserAgent:    truncateUA(r.UserAgent()),
-			JA4:          tlsInfo.JA4,
-			JA4H:         httpFP.JA4H,
-			TLSVersion:   tlsInfo.TLSVersion,
-			ALPN:         tlsInfo.ALPN,
-			ClaimedBot:   httpFP.ClaimedBot,
-			BotStatus:    string(botStatus),
-			SpoofSignals: httpFP.SpoofSignals,
-			Action:       "rate_limited_429",
+			Timestamp:     now,
+			Method:        r.Method,
+			Path:          truncatePath(r.URL.Path),
+			Status:        http.StatusTooManyRequests,
+			UserAgent:     truncateUA(r.UserAgent()),
+			JA4:           tlsInfo.JA4,
+			JA4H:          httpFP.JA4H,
+			TLSVersion:    tlsInfo.TLSVersion,
+			ALPN:          tlsInfo.ALPN,
+			ClaimedBot:    httpFP.ClaimedBot,
+			BotStatus:     string(botStatus),
+			ProbeCategory: probeCat,
+			SpoofSignals:  httpFP.SpoofSignals,
+			Action:        "rate_limited_429",
 		})
 		return
 	}
@@ -230,22 +260,23 @@ func (s *Sensor) handleLabyrinth(w http.ResponseWriter, r *http.Request) {
 	n, _ := w.Write([]byte(page.HTML))
 
 	s.emit(clientIP, telemetry.Event{
-		Timestamp:    now,
-		Method:       r.Method,
-		Path:         truncatePath(r.URL.Path),
-		Depth:        page.Depth,
-		Status:       http.StatusOK,
-		ResponseByte: n,
-		BallastBytes: page.BallastBytes,
-		UserAgent:    truncateUA(r.UserAgent()),
-		JA4:          tlsInfo.JA4,
-		JA4H:         httpFP.JA4H,
-		TLSVersion:   tlsInfo.TLSVersion,
-		ALPN:         tlsInfo.ALPN,
-		ClaimedBot:   httpFP.ClaimedBot,
-		BotStatus:    string(botStatus),
-		SpoofSignals: httpFP.SpoofSignals,
-		Action:       "labyrinth",
+		Timestamp:     now,
+		Method:        r.Method,
+		Path:          truncatePath(r.URL.Path),
+		Depth:         page.Depth,
+		Status:        http.StatusOK,
+		ResponseByte:  n,
+		BallastBytes:  page.BallastBytes,
+		UserAgent:     truncateUA(r.UserAgent()),
+		JA4:           tlsInfo.JA4,
+		JA4H:          httpFP.JA4H,
+		TLSVersion:    tlsInfo.TLSVersion,
+		ALPN:          tlsInfo.ALPN,
+		ClaimedBot:    httpFP.ClaimedBot,
+		BotStatus:     string(botStatus),
+		ProbeCategory: probeCat,
+		SpoofSignals:  httpFP.SpoofSignals,
+		Action:        "labyrinth",
 	})
 }
 

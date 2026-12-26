@@ -36,6 +36,14 @@ type CountBucket struct {
 	Count int    `json:"count"`
 }
 
+// UACarouselIP highlights a single exit IP rotating >=3 distinct User-Agents (typical of single-host exploit scanners).
+type UACarouselIP struct {
+	IPHash      string `json:"ip_hash"`
+	IPPrefix    string `json:"ip_prefix,omitempty"`
+	DistinctUAs int    `json:"distinct_user_agents"`
+	Hits        int    `json:"hits"`
+}
+
 // Report is the aggregated passive OSINT and cost-attribution report for a telemetry capture.
 type Report struct {
 	TotalRequests          int            `json:"total_requests"`
@@ -52,10 +60,12 @@ type Report struct {
 	EstimatedProxyGB       float64        `json:"estimated_proxy_gb"`   // includes ~12% proxy tunnel overhead
 	DepthDistribution      map[int]int    `json:"depth_distribution"`
 	BotStatusCounts        map[string]int `json:"bot_status_counts"`
+	ProbeCategoryCounts    map[string]int `json:"probe_category_counts,omitempty"`
 	SpoofSignalCounts      map[string]int `json:"spoof_signal_counts"`
 	TopJA4                 []CountBucket  `json:"top_ja4"`
 	TopUAFamilies          []CountBucket  `json:"top_ua_families"`
 	UAOverlaps             []UAOverlap    `json:"ua_overlaps"`
+	UACarouselIPs          []UACarouselIP `json:"ua_carousel_ips,omitempty"`
 	NetworkClassCounts     map[string]int `json:"network_class_counts,omitempty"`
 	TopCountries           []CountBucket  `json:"top_countries,omitempty"`
 	TopASNs                []CountBucket  `json:"top_asns,omitempty"`
@@ -128,9 +138,10 @@ func UAFamily(ev telemetry.Event) string {
 // When enrichASN is true, unique /24 prefixes are passively resolved via Team Cymru DNS (max 10 concurrent lookups).
 func AnalyzeJSONL(ctx context.Context, r io.Reader, enrichASN bool) (Report, error) {
 	rep := Report{
-		DepthDistribution: make(map[int]int),
-		BotStatusCounts:   make(map[string]int),
-		SpoofSignalCounts: make(map[string]int),
+		DepthDistribution:   make(map[int]int),
+		BotStatusCounts:     make(map[string]int),
+		ProbeCategoryCounts: make(map[string]int),
+		SpoofSignalCounts:   make(map[string]int),
 	}
 
 	uniqueIPs := make(map[string]struct{})
@@ -139,6 +150,9 @@ func AnalyzeJSONL(ctx context.Context, r io.Reader, enrichASN bool) (Report, err
 	ja4Counts := make(map[string]int)
 	familyCounts := make(map[string]int)
 	familyIPs := make(map[string]map[string]struct{})
+	ipUAs := make(map[string]map[string]struct{})
+	ipHitCount := make(map[string]int)
+	ipPrefixMap := make(map[string]string)
 
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -158,11 +172,24 @@ func AnalyzeJSONL(ctx context.Context, r io.Reader, enrichASN bool) (Report, err
 		if ev.BotStatus != "" {
 			rep.BotStatusCounts[ev.BotStatus]++
 		}
+		if ev.ProbeCategory != "" {
+			rep.ProbeCategoryCounts[ev.ProbeCategory]++
+		}
 		for _, sig := range ev.SpoofSignals {
 			rep.SpoofSignalCounts[sig]++
 		}
 		if ev.IPHash != "" {
 			uniqueIPs[ev.IPHash] = struct{}{}
+			ipHitCount[ev.IPHash]++
+			if ev.IPPrefix != "" && ev.IPPrefix != "unknown" {
+				ipPrefixMap[ev.IPHash] = ev.IPPrefix
+			}
+			if ev.UserAgent != "" {
+				if ipUAs[ev.IPHash] == nil {
+					ipUAs[ev.IPHash] = make(map[string]struct{})
+				}
+				ipUAs[ev.IPHash][ev.UserAgent] = struct{}{}
+			}
 		}
 		if ev.IPPrefix != "" && ev.IPPrefix != "unknown" {
 			uniquePrefixes[ev.IPPrefix]++
@@ -214,6 +241,7 @@ func AnalyzeJSONL(ctx context.Context, r io.Reader, enrichASN bool) (Report, err
 	rep.TopJA4 = topBuckets(ja4Counts, 10)
 	rep.TopUAFamilies = topBuckets(familyCounts, 10)
 	rep.UAOverlaps = computeUAOverlaps(familyIPs)
+	rep.UACarouselIPs = computeUACarousels(ipUAs, ipHitCount, ipPrefixMap)
 
 	if enrichASN && len(uniquePrefixes) > 0 {
 		enrichPrefixes(ctx, uniquePrefixes, &rep)
@@ -278,6 +306,30 @@ func computeUAOverlaps(familyIPs map[string]map[string]struct{}) []UAOverlap {
 		overlaps = overlaps[:15]
 	}
 	return overlaps
+}
+
+func computeUACarousels(ipUAs map[string]map[string]struct{}, ipHits map[string]int, ipPrefixes map[string]string) []UACarouselIP {
+	var out []UACarouselIP
+	for ipHash, uas := range ipUAs {
+		if len(uas) >= 3 {
+			out = append(out, UACarouselIP{
+				IPHash:      ipHash,
+				IPPrefix:    ipPrefixes[ipHash],
+				DistinctUAs: len(uas),
+				Hits:        ipHits[ipHash],
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].DistinctUAs != out[j].DistinctUAs {
+			return out[i].DistinctUAs > out[j].DistinctUAs
+		}
+		return out[i].Hits > out[j].Hits
+	})
+	if len(out) > 15 {
+		out = out[:15]
+	}
+	return out
 }
 
 func enrichPrefixes(ctx context.Context, prefixes map[string]int, rep *Report) {
