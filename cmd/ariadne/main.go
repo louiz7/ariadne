@@ -215,6 +215,8 @@ func runTrace(args []string) error {
 	fs := flag.NewFlagSet("trace", flag.ContinueOnError)
 	targetIP := fs.String("ip", "", "Single public unicast IPv4/IPv6 address to trace passively")
 	targetIPs := fs.String("ips", "", "Comma-separated public IPs to trace and cluster across ASNs")
+	ipFile := fs.String("file", "", "Path to newline/comma-separated file of public IPs to trace")
+	concurrency := fs.Int("concurrency", 8, "Concurrent passive lookup workers (1..16)")
 	skipCT := fs.Bool("skip-ct", false, "Skip crt.sh Certificate Transparency pivot")
 	forceDeep := fs.Bool("force-deep", false, "Override residential/mobile ethics gate (use only for authorized lab targets)")
 	asJSON := fs.Bool("json", false, "Emit machine-readable JSON report")
@@ -222,17 +224,46 @@ func runTrace(args []string) error {
 		return err
 	}
 
+	seen := make(map[string]struct{})
 	var ipList []string
-	if v := strings.TrimSpace(*targetIP); v != "" {
+	addIP := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" || strings.HasPrefix(v, "#") {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
 		ipList = append(ipList, v)
 	}
+	addIP(*targetIP)
 	for _, item := range strings.Split(*targetIPs, ",") {
-		if v := strings.TrimSpace(item); v != "" {
-			ipList = append(ipList, v)
+		addIP(item)
+	}
+	if strings.TrimSpace(*ipFile) != "" {
+		raw, err := os.ReadFile(*ipFile)
+		if err != nil {
+			return err
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			if idx := strings.IndexByte(line, '#'); idx >= 0 {
+				line = line[:idx]
+			}
+			for _, item := range strings.Split(line, ",") {
+				addIP(item)
+			}
 		}
 	}
 	if len(ipList) == 0 {
-		return fmt.Errorf("missing required --ip or --ips flag")
+		return fmt.Errorf("missing required --ip, --ips, or --file flag")
+	}
+	workers := *concurrency
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > 16 {
+		workers = 16
 	}
 
 	tr := osint.NewTracer()
@@ -243,7 +274,7 @@ func runTrace(args []string) error {
 
 	reports := make([]osint.TraceReport, len(ipList))
 	errs := make([]error, len(ipList))
-	sem := make(chan struct{}, 5) // polite concurrency cap across public passive registries
+	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
 	for i, ip := range ipList {
 		wg.Add(1)

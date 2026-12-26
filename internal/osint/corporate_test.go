@@ -23,6 +23,15 @@ func TestExtractCorporateCandidatesAndMatching(t *testing.T) {
 	if entityNameMatches("3NT SOLUTIONS LLP", "Completely Unrelated Solutions Ltd") {
 		t.Fatal("unexpected false positive match")
 	}
+	if entityNameMatches("Microsoft Corporation", "MICROSOFT CORPORATION SAVINGS PLUS 401(K) PLAN") {
+		t.Fatal("expected pension/401k subsidiary to be rejected")
+	}
+	if entityNameMatches("Google LLC", "GOOGLE ENERGY LLC") {
+		t.Fatal("expected noisy energy subsidiary to be rejected")
+	}
+	if !isFreemailAddress("bucklog@tuta.com") || !isFreemailAddress("ops@pm.me") {
+		t.Fatal("expected tuta.com and pm.me to be flagged as freemail")
+	}
 }
 
 func TestTracerEnrichesUpstreamsPeeringDBGLEIFAndUKCompaniesHouse(t *testing.T) {

@@ -207,7 +207,7 @@ func (t *Tracer) fetchGLEIF(ctx context.Context, companyName string) ([]Corporat
 			} `json:"attributes"`
 		} `json:"data"`
 	}
-	u := t.gleifBase + "lei-records?filter%5Bfulltext%5D=" + url.QueryEscape(q) + "&page%5Bsize%5D=3"
+	u := t.gleifBase + "lei-records?filter%5Bfulltext%5D=" + url.QueryEscape(q) + "&page%5Bsize%5D=8"
 	if err := t.fetchJSON(ctx, u, &body); err != nil {
 		return nil, err
 	}
@@ -227,6 +227,13 @@ func (t *Tracer) fetchGLEIF(ctx context.Context, companyName string) ([]Corporat
 			RegisteredCity:  strings.TrimSpace(item.Attributes.Entity.LegalAddress.City),
 			PublicRecordURL: "https://search.gleif.org/#/record/" + url.PathEscape(item.ID),
 		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		// Prefer shortest exact legal-name match over subsidiary variants
+		return len(out[i].LegalName) < len(out[j].LegalName)
+	})
+	if len(out) > 2 {
+		out = out[:2]
 	}
 	t.cacheMu.Lock()
 	t.gleifCache[cacheKey] = out
@@ -372,29 +379,47 @@ func looksLikeUKCompany(name, bgpOrg, rdapCountry string) bool {
 }
 
 // entityNameMatches prevents false-positive fuzzy matches by requiring all significant query tokens
-// (length >= 3, excluding generic suffixes) to appear in the candidate legal name.
+// to match, rejecting unrelated pension/trust/plan subsidiaries, and bounding extra tokens.
 func entityNameMatches(query, candidate string) bool {
 	qTokens := significantTokens(query)
 	if len(qTokens) == 0 {
 		return false
 	}
-	cSet := make(map[string]struct{})
-	for _, tok := range significantTokens(candidate) {
+	cTokens := significantTokens(candidate)
+	if len(cTokens) == 0 || len(cTokens) > len(qTokens)+1 {
+		return false
+	}
+	qSet := make(map[string]struct{}, len(qTokens))
+	for _, tok := range qTokens {
+		qSet[tok] = struct{}{}
+	}
+	noisySubsidiary := map[string]bool{
+		"savings": true, "pension": true, "plan": true, "trust": true,
+		"foundation": true, "fund": true, "401": true, "401k": true,
+		"retirement": true, "energy": true, "charitable": true,
+	}
+	cSet := make(map[string]struct{}, len(cTokens))
+	for _, tok := range cTokens {
+		if noisySubsidiary[tok] {
+			if _, inQ := qSet[tok]; !inQ {
+				return false
+			}
+		}
 		cSet[tok] = struct{}{}
 	}
-	matched := 0
 	for _, qt := range qTokens {
-		if _, ok := cSet[qt]; ok {
-			matched++
+		if _, ok := cSet[qt]; !ok {
+			return false
 		}
 	}
-	return matched == len(qTokens)
+	return true
 }
 
 func significantTokens(s string) []string {
 	stop := map[string]bool{
 		"ltd": true, "limited": true, "llp": true, "llc": true, "inc": true,
-		"gmbh": true, "bv": true, "nv": true, "sa": true, "ag": true, "the": true, "and": true,
+		"corp": true, "corporation": true, "gmbh": true, "bv": true, "nv": true,
+		"sa": true, "ag": true, "sarl": true, "ooo": true, "the": true, "and": true,
 	}
 	var cleaned strings.Builder
 	for i := 0; i < len(s); i++ {

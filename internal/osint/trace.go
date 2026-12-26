@@ -87,6 +87,7 @@ type Tracer struct {
 	footprintCache map[string]*ASNFootprint
 	peeringCache   map[string]*PeeringDBInfo
 	gleifCache     map[string][]CorporateEntity
+	crtshCache     map[string][]string
 }
 
 // NewTracer creates a passive Tracer wired to public, API-key-free OSINT endpoints.
@@ -107,6 +108,7 @@ func NewTracer() *Tracer {
 		footprintCache:     make(map[string]*ASNFootprint),
 		peeringCache:       make(map[string]*PeeringDBInfo),
 		gleifCache:         make(map[string][]CorporateEntity),
+		crtshCache:         make(map[string][]string),
 	}
 }
 
@@ -141,6 +143,14 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 		rep.RIPEPrefix = prefix
 		if rep.BGP.ASN == "" && len(asns) > 0 {
 			rep.BGP.ASN = "AS" + asns[0]
+		}
+		if rep.BGP.ASN != "" && rep.BGP.OrgName == "" {
+			if org := t.bgp.lookupOrg(ctx, rep.BGP.ASN); org != "" {
+				rep.BGP.OrgName = org
+				if rep.BGP.NetworkClass == "unknown" {
+					rep.BGP.NetworkClass = ClassifyNetworkOrg(org)
+				}
+			}
 		}
 	} else {
 		rep.Warnings = append(rep.Warnings, "ripestat-network-info: "+err.Error())
@@ -494,6 +504,17 @@ func (t *Tracer) fetchCrtSh(ctx context.Context, domain string, limit int) ([]st
 	if !isSafeDomain(domain) {
 		return nil, errors.New("invalid domain")
 	}
+	t.cacheMu.Lock()
+	if cached, ok := t.crtshCache[domain]; ok {
+		t.cacheMu.Unlock()
+		n := len(cached)
+		if n > limit {
+			n = limit
+		}
+		return append([]string(nil), cached[:n]...), nil
+	}
+	t.cacheMu.Unlock()
+
 	var rows []struct {
 		NameValue string `json:"name_value"`
 	}
@@ -515,6 +536,9 @@ func (t *Tracer) fetchCrtSh(ctx context.Context, domain string, limit int) ([]st
 		out = append(out, n)
 	}
 	sort.Strings(out)
+	t.cacheMu.Lock()
+	t.crtshCache[domain] = out
+	t.cacheMu.Unlock()
 	if len(out) > limit {
 		out = out[:limit]
 	}
@@ -621,9 +645,10 @@ func isFreemailAddress(email string) bool {
 	}
 	dom := strings.ToLower(strings.TrimSpace(email[at+1:]))
 	for _, f := range []string{
-		"gmail.com", "googlemail.com", "proton.me", "protonmail.com",
+		"gmail.com", "googlemail.com", "proton.me", "protonmail.com", "pm.me",
 		"yandex.ru", "yandex.com", "mail.ru", "outlook.com", "hotmail.com",
-		"yahoo.com", "tutanota.com", "tuta.io",
+		"yahoo.com", "tutanota.com", "tuta.io", "tuta.com", "gmx.de", "gmx.net",
+		"web.de", "icloud.com",
 	} {
 		if dom == f {
 			return true
