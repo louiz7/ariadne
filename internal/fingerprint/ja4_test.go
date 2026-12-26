@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -164,5 +165,23 @@ func TestComputeJA4HDetectsMalformedStaleUAAndRawIPReferer(t *testing.T) {
 	}
 	if !foundStale {
 		t.Fatalf("expected stale_scraper_ua_list, got %v", fpOld.SpoofSignals)
+	}
+}
+
+func TestExtractLeakedIPsFiltersPrivateAndSelf(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/archive", nil)
+	req.Header.Set("X-Forwarded-For", "10.0.0.5, 198.51.100.77, 203.0.113.9")
+	req.Header.Set("Forwarded", `for="192.0.2.44:8080";proto=https`)
+	req.Header.Set("Referer", "http://198.51.100.20/")
+
+	leaked := ExtractLeakedIPs(req, netip.MustParseAddr("198.51.100.77"))
+	want := []string{"192.0.2.44", "198.51.100.20", "203.0.113.9"}
+	if len(leaked) != len(want) {
+		t.Fatalf("expected %v, got %v", want, leaked)
+	}
+	for i, w := range want {
+		if leaked[i].String() != w {
+			t.Fatalf("index %d: want %s, got %s", i, w, leaked[i].String())
+		}
 	}
 }

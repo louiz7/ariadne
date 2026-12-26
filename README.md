@@ -81,17 +81,53 @@ ARIADNE_IP_HASH_SALT="$(openssl rand -hex 32)" \
 ./ariadne analyze --input capture.jsonl --enrich-asn --json
 ```
 
+### Trace a raw server / datacenter / leaked-header IP passively ("to the base")
+
+```bash
+# Multi-stage passive pivot: Team Cymru BGP -> RIPEstat -> RDAP -> Shodan InternetDB -> rDNS -> crt.sh CT
+# (100% passive, zero API keys required, zero packets sent to target IP)
+./ariadne trace --ip 198.51.100.10
+
+# Machine-readable JSON output
+./ariadne trace --ip 198.51.100.10 --json
+```
+
+**Built-in Ethics Gate:** `ariadne trace` automatically halts deep host pivoting (`InternetDB` / `crt.sh`) when Stage 1 classifies an IP as a consumer `residential_isp` or `mobile` exit, focusing deep infrastructure pivoting strictly on datacenter hosts, proxy gateways, scanners, and leaked server IPs.
+
+## Passive Base-Attribution Pipeline (`ariadne trace`)
+
+```text
+Incoming Request / Raw Server IP / Leaked Header IP
+   │
+   ├─► Stage 1: Network & Ownership Coherency
+   │     • Team Cymru BGP DNS (announcing ASN, country)
+   │     • RIPEstat (prefix, authoritative abuse contact)
+   │     • RDAP (registry org, netname, registration date)
+   │     └─► Flags geo_drift & leased_subnet_candidate mismatches
+   │
+   ├─► Ethics Gate
+   │     • residential_isp / mobile ──► STOP (aggregate by ASN/pool only)
+   │     • datacenter / proxy / leaked server ──► continue to Stage 2
+   │
+   └─► Stage 2: Passive Infrastructure Pivoting (0 packets to target IP)
+         • Shodan InternetDB (pre-indexed ports, hostnames, proxy/vpn tags, CPEs)
+         • Passive rDNS + generic cloud/ISP zone filtering
+         • crt.sh Certificate Transparency pivot on operator domains (SANs & sister hosts)
+         └─► Role classification: proxy_gateway_candidate | operator_infra_candidate | datacenter_host
+```
+
 ## Architecture
 
 ```text
-cmd/ariadne/main.go               CLI entrypoints (`serve` and `analyze`)
+cmd/ariadne/main.go               CLI entrypoints (`serve`, `analyze`, and `trace`)
 internal/fingerprint/ja4.go       Raw TLS ClientHello parser (JA4) + non-blocking JA4Listener
-internal/fingerprint/ja4h.go      HTTP header-order fingerprint (JA4H) + UA spoofing signals
+internal/fingerprint/ja4h.go      HTTP header-order fingerprint (JA4H), spoof signals & leaked-IP extraction
 internal/labyrinth/generator.go   Stateless SHA-256 HTML maze + opt-in rate-capped ballast
 internal/osint/botverify.go       Verified crawler CIDRs + optional FCrDNS verifier
 internal/osint/bgp.go             Passive Team Cymru DNS ASN resolver + org classifier
-internal/osint/pool.go            Birthday-paradox pool estimator, UA overlaps, cost matrix
-internal/telemetry/logger.go      Privacy-preserving JSONL writer (HMAC hash + /24 /48 prefix)
+internal/osint/pool.go            Birthday-paradox pool estimator, UA overlaps, UA carousels, cost matrix
+internal/osint/trace.go           Multi-stage passive base-attribution tracer (RDAP/RIPEstat/InternetDB/crt.sh)
+internal/telemetry/logger.go      Privacy-preserving JSONL writer (HMAC hash + /24 /48 prefix + leaked prefixes)
 internal/server/server.go         Hardened net/http sensor with explicit proxy trust & caps
 ```
 

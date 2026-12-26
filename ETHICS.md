@@ -7,6 +7,7 @@ Ariadne is designed strictly for **defensive security research, passive traffic 
 1. **Strictly Passive Observation Only:**
    Ariadne never initiates outbound probes, port scans, banner grabs, or HTTP requests toward visiting client IPs. Residential proxy exit nodes frequently belong to unaware consumer households or mobile devices running third-party SDKs; actively probing those hosts is both unethical and potentially unlawful.
    - Optional ASN enrichment (`--enrich-asn`) queries public BGP DNS records (Team Cymru `origin.asn.cymru.com`) using only truncated `/24` network prefixes.
+   - Multi-stage passive attribution (`ariadne trace`) queries only public passive registries and pre-indexed databases (`rdap.org`, RIPEstat, Shodan InternetDB, `crt.sh`) and enforces an automatic **residential/mobile ethics gate** that halts deep host pivoting on consumer ISP/mobile exits by default. Non-global/private/loopback IPs are rejected fail-closed.
 
 2. **Privacy by Design:**
    - Raw IP addresses are **not stored** by default (`--store-raw-ip=false`).

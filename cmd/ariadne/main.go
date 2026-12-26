@@ -31,6 +31,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "ariadne analyze: %v\n", err)
 			os.Exit(1)
 		}
+	case "trace":
+		if err := runTrace(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "ariadne trace: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		usage()
 		os.Exit(2)
@@ -42,7 +47,8 @@ func usage() {
 
 Usage:
   ariadne serve   [flags]   Start the passive HTTP/HTTPS sensor
-  ariadne analyze [flags]   Analyze a JSONL telemetry capture (pool size, UA overlaps, ASN, cost)`)
+  ariadne analyze [flags]   Analyze a JSONL telemetry capture (pool size, UA overlaps, ASN, cost)
+  ariadne trace   [flags]   Run multi-stage passive attribution on a public IP (BGP/RDAP/RIPEstat/InternetDB/crt.sh)`)
 }
 
 func runServe(args []string) error {
@@ -201,5 +207,72 @@ func runAnalyze(args []string) error {
 	for _, c := range rep.EstimatedCosts {
 		fmt.Printf("  %-36s %-18s $%.2f – $%.2f\n", c.Model, c.Unit, c.LowUSD, c.HighUSD)
 	}
+	return nil
+}
+
+func runTrace(args []string) error {
+	fs := flag.NewFlagSet("trace", flag.ContinueOnError)
+	targetIP := fs.String("ip", "", "Public unicast IPv4/IPv6 address to trace passively")
+	skipCT := fs.Bool("skip-ct", false, "Skip crt.sh Certificate Transparency pivot")
+	forceDeep := fs.Bool("force-deep", false, "Override residential/mobile ethics gate (use only for authorized lab targets)")
+	asJSON := fs.Bool("json", false, "Emit machine-readable JSON report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*targetIP) == "" {
+		return fmt.Errorf("missing required --ip flag")
+	}
+
+	tr := osint.NewTracer()
+	rep, err := tr.Trace(context.Background(), *targetIP, osint.TraceOptions{
+		SkipCT:    *skipCT,
+		ForceDeep: *forceDeep,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+
+	fmt.Printf("=== Ariadne Passive Base-Attribution Trace ===\n")
+	fmt.Printf("Target IP:      %s\n", rep.TargetIP)
+	fmt.Printf("Attribution:    %s (confidence: %s)\n", rep.Role, rep.Confidence)
+	fmt.Printf("BGP / ASN:      %s | %s | class=%s | org=%s\n", rep.BGP.ASN, rep.BGP.Country, rep.BGP.NetworkClass, rep.BGP.OrgName)
+	if rep.RIPEPrefix != "" || rep.RIPEAbuseEmail != "" {
+		fmt.Printf("RIPEstat:       prefix=%s | abuse=%s\n", rep.RIPEPrefix, rep.RIPEAbuseEmail)
+	}
+	if rep.RDAP != nil {
+		fmt.Printf("RDAP:           name=%s | country=%s | org=%s | registered=%s\n",
+			rep.RDAP.Name, rep.RDAP.Country, rep.RDAP.OrgName, rep.RDAP.RegisteredAt)
+		if len(rep.RDAP.AbuseEmails) > 0 {
+			fmt.Printf("RDAP Emails:    %s\n", strings.Join(rep.RDAP.AbuseEmails, ", "))
+		}
+	}
+	if len(rep.Anomalies) > 0 {
+		fmt.Printf("Anomalies:      %s\n", strings.Join(rep.Anomalies, ", "))
+	}
+	if rep.DeepPivotSkipped != "" {
+		fmt.Printf("Ethics Gate:    deep host pivot skipped (%s)\n", rep.DeepPivotSkipped)
+	}
+	if len(rep.ReverseDNS) > 0 {
+		fmt.Printf("Reverse DNS:    %s\n", strings.Join(rep.ReverseDNS, ", "))
+	}
+	if rep.InternetDB != nil {
+		fmt.Printf("InternetDB:     ports=%v | tags=%v | hostnames=%v | vulns=%d\n",
+			rep.InternetDB.Ports, rep.InternetDB.Tags, rep.InternetDB.Hostnames, rep.InternetDB.VulnCount)
+	}
+	if len(rep.OperatorDomains) > 0 {
+		fmt.Printf("Operator Domains: %s\n", strings.Join(rep.OperatorDomains, ", "))
+	}
+	if len(rep.CTSubdomains) > 0 {
+		fmt.Printf("CT Subdomains (%d):\n", len(rep.CTSubdomains))
+		for _, sub := range rep.CTSubdomains {
+			fmt.Printf("  - %s\n", sub)
+		}
+	}
+	fmt.Printf("Sources:        %s\n", strings.Join(rep.SourcesQueried, ", "))
 	return nil
 }

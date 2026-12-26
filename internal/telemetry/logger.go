@@ -29,11 +29,13 @@ type Event struct {
 	JA4H         string    `json:"ja4h,omitempty"`
 	TLSVersion   string    `json:"tls_version,omitempty"`
 	ALPN         string    `json:"alpn,omitempty"`
-	ClaimedBot    string    `json:"claimed_bot,omitempty"`
-	BotStatus     string    `json:"bot_status,omitempty"` // verified_bot | spoofed_bot | unverified
-	ProbeCategory string    `json:"probe_category,omitempty"`
-	SpoofSignals  []string  `json:"spoof_signals,omitempty"`
-	Action        string    `json:"action"` // labyrinth | evicted_410 | rate_limited_429 | probe_404
+	ClaimedBot     string    `json:"claimed_bot,omitempty"`
+	BotStatus      string    `json:"bot_status,omitempty"` // verified_bot | spoofed_bot | unverified
+	ProbeCategory  string    `json:"probe_category,omitempty"`
+	LeakedPrefixes []string  `json:"leaked_prefixes,omitempty"` // truncated /24 or /48 of any global IP leaked in proxy/referer headers
+	LeakedRawIPs   []string  `json:"leaked_raw_ips,omitempty"`  // populated only when storeRawIP=true
+	SpoofSignals   []string  `json:"spoof_signals,omitempty"`
+	Action         string    `json:"action"` // labyrinth | evicted_410 | rate_limited_429 | probe_404
 }
 
 // Logger writes bounded, privacy-preserving JSONL telemetry records.
@@ -125,6 +127,7 @@ func (l *Logger) Record(ip netip.Addr, ev Event) error {
 		ev.RawIP = ip.String()
 	} else {
 		ev.RawIP = ""
+		ev.LeakedRawIPs = nil
 	}
 	line, err := json.Marshal(ev)
 	if err != nil {

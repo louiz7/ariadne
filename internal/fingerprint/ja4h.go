@@ -188,6 +188,64 @@ func isRawIPReferer(raw string) bool {
 	return err == nil
 }
 
+// ExtractLeakedIPs passively collects distinct global unicast IPs leaked in proxy/forwarding
+// or raw-IP Referer headers (excluding the resolved clientIP and non-global addresses).
+// These values are NEVER trusted for access control; they serve solely as passive OSINT pivots.
+func ExtractLeakedIPs(r *http.Request, clientIP netip.Addr) []netip.Addr {
+	seen := make(map[netip.Addr]struct{})
+	addCandidate := func(raw string) {
+		raw = strings.TrimSpace(strings.Trim(raw, "\"[]"))
+		// Strip optional port on IPv4:port
+		if strings.Count(raw, ":") == 1 {
+			if host, _, ok := strings.Cut(raw, ":"); ok {
+				raw = host
+			}
+		}
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			return
+		}
+		addr = addr.Unmap()
+		if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr == clientIP.Unmap() {
+			return
+		}
+		seen[addr] = struct{}{}
+	}
+
+	for _, hdr := range []string{
+		"X-Forwarded-For", "X-Real-IP", "True-Client-IP", "Client-IP", "X-ProxyUser-Ip",
+	} {
+		for _, val := range r.Header.Values(hdr) {
+			for _, part := range strings.Split(val, ",") {
+				addCandidate(part)
+			}
+		}
+	}
+	// RFC 7239 Forwarded: for=203.0.113.4;proto=https
+	for _, val := range r.Header.Values("Forwarded") {
+		for _, seg := range strings.Split(val, ",") {
+			for _, kv := range strings.Split(seg, ";") {
+				kv = strings.TrimSpace(kv)
+				if strings.HasPrefix(strings.ToLower(kv), "for=") {
+					addCandidate(kv[4:])
+				}
+			}
+		}
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		if u, err := url.Parse(ref); err == nil && u.Hostname() != "" {
+			addCandidate(u.Hostname())
+		}
+	}
+
+	out := make([]netip.Addr, 0, len(seen))
+	for a := range seen {
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Compare(out[j]) < 0 })
+	return out
+}
+
 func normalizeLang(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

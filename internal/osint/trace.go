@@ -1,0 +1,503 @@
+package osint
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	maxUpstreamBodyBytes = 512 * 1024 // 512 KiB hard cap on passive OSINT API responses
+	traceHTTPTimeout     = 8 * time.Second
+)
+
+// TraceOptions configures a passive infrastructure attribution lookup.
+type TraceOptions struct {
+	SkipCT       bool // skip crt.sh Certificate Transparency lookup
+	ForceDeep    bool // override residential ethics-gate only for authorized lab targets
+	MaxCTDomains int  // cap distinct CT subdomains returned (default 20)
+}
+
+// RDAPSummary contains registry ownership fields extracted from RDAP.
+type RDAPSummary struct {
+	Handle       string   `json:"handle,omitempty"`
+	Name         string   `json:"name,omitempty"`
+	Country      string   `json:"country,omitempty"`
+	OrgName      string   `json:"org_name,omitempty"`
+	AbuseEmails  []string `json:"abuse_emails,omitempty"`
+	RegisteredAt string   `json:"registered_at,omitempty"`
+}
+
+// InternetDBSummary mirrors passive host telemetry from Shodan InternetDB (0 active packets).
+type InternetDBSummary struct {
+	Ports     []int    `json:"ports,omitempty"`
+	Hostnames []string `json:"hostnames,omitempty"`
+	CPEs      []string `json:"cpes,omitempty"`
+	Tags      []string `json:"tags,omitempty"`
+	VulnCount int      `json:"vuln_count,omitempty"`
+}
+
+// TraceReport is the multi-stage passive attribution output for a single target IP.
+type TraceReport struct {
+	TargetIP         string             `json:"target_ip"`
+	Role             string             `json:"role"` // residential_exit | proxy_gateway_candidate | operator_infra_candidate | datacenter_host
+	Confidence       string             `json:"confidence"`
+	BGP              ASNInfo            `json:"bgp"`
+	RIPEPrefix       string             `json:"ripe_prefix,omitempty"`
+	RIPEAbuseEmail   string             `json:"ripe_abuse_email,omitempty"`
+	RDAP             *RDAPSummary       `json:"rdap,omitempty"`
+	Anomalies        []string           `json:"anomalies,omitempty"` // geo_drift | leased_subnet_candidate | proxy_ports_exposed
+	DeepPivotSkipped string             `json:"deep_pivot_skipped,omitempty"`
+	ReverseDNS       []string           `json:"reverse_dns,omitempty"`
+	InternetDB       *InternetDBSummary `json:"internetdb,omitempty"`
+	OperatorDomains  []string           `json:"operator_domains,omitempty"`
+	CTSubdomains     []string           `json:"ct_subdomains,omitempty"`
+	SourcesQueried   []string           `json:"sources_queried"`
+	Warnings         []string           `json:"warnings,omitempty"`
+}
+
+// Tracer performs strictly passive multi-source OSINT attribution for an IP address.
+type Tracer struct {
+	httpClient    *http.Client
+	bgp           *BGPResolver
+	rdnsLookup    func(ctx context.Context, ip string) ([]string, error)
+	rdapBase      string
+	ripeBase      string
+	internetDBURL string
+	crtshBase     string
+}
+
+// NewTracer creates a passive Tracer wired to public, API-key-free OSINT endpoints.
+func NewTracer() *Tracer {
+	return &Tracer{
+		httpClient: &http.Client{
+			Timeout: traceHTTPTimeout,
+		},
+		bgp:           NewBGPResolver(),
+		rdnsLookup:    net.DefaultResolver.LookupAddr,
+		rdapBase:      "https://rdap.org/ip/",
+		ripeBase:      "https://stat.ripe.net/data/",
+		internetDBURL: "https://internetdb.shodan.io/",
+		crtshBase:     "https://crt.sh/",
+	}
+}
+
+// Trace runs a multi-stage passive attribution pipeline on a global unicast IP address.
+// Rejects private/loopback/link-local addresses fail-closed to prevent SSRF or internal probing.
+func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (TraceReport, error) {
+	ip, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+	if err != nil {
+		return TraceReport{}, fmt.Errorf("invalid IP %q: %w", rawIP, err)
+	}
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return TraceReport{}, fmt.Errorf("refusing non-global IP %q (only public unicast IPs may be traced)", ip)
+	}
+	if opts.MaxCTDomains <= 0 {
+		opts.MaxCTDomains = 20
+	}
+
+	rep := TraceReport{
+		TargetIP:   ip.String(),
+		Role:       "datacenter_host",
+		Confidence: "low",
+	}
+
+	// Stage 1A: Passive BGP via Team Cymru DNS
+	rep.BGP = t.bgp.LookupPrefix(ctx, ip.String())
+	rep.SourcesQueried = append(rep.SourcesQueried, "team-cymru-bgp-dns")
+
+	// Stage 1B: RIPEstat network-info & abuse-contact-finder (free, passive)
+	if prefix, asns, err := t.fetchRIPENetworkInfo(ctx, ip.String()); err == nil {
+		rep.SourcesQueried = append(rep.SourcesQueried, "ripestat-network-info")
+		rep.RIPEPrefix = prefix
+		if rep.BGP.ASN == "" && len(asns) > 0 {
+			rep.BGP.ASN = "AS" + asns[0]
+		}
+	} else {
+		rep.Warnings = append(rep.Warnings, "ripestat-network-info: "+err.Error())
+	}
+	if abuse, err := t.fetchRIPEAbuse(ctx, ip.String()); err == nil && abuse != "" {
+		rep.SourcesQueried = append(rep.SourcesQueried, "ripestat-abuse")
+		rep.RIPEAbuseEmail = abuse
+	}
+
+	// Stage 1C: RDAP registry ownership lookup
+	if rdap, err := t.fetchRDAP(ctx, ip.String()); err == nil {
+		rep.SourcesQueried = append(rep.SourcesQueried, "rdap")
+		rep.RDAP = rdap
+		if rep.BGP.NetworkClass == "unknown" && rdap.OrgName != "" {
+			rep.BGP.NetworkClass = ClassifyNetworkOrg(rdap.OrgName)
+		}
+		if rep.BGP.NetworkClass == "unknown" && rdap.Name != "" {
+			rep.BGP.NetworkClass = ClassifyNetworkOrg(rdap.Name)
+		}
+	} else {
+		rep.Warnings = append(rep.Warnings, "rdap: "+err.Error())
+	}
+
+	// Cross-check BGP vs. RDAP for geo-drift and leased-subnet proxy signals.
+	if rep.RDAP != nil {
+		if rep.RDAP.Country != "" && rep.BGP.Country != "" &&
+			!strings.EqualFold(rep.RDAP.Country, rep.BGP.Country) {
+			rep.Anomalies = append(rep.Anomalies, "geo_drift")
+		}
+		rdapClass := ClassifyNetworkOrg(rep.RDAP.OrgName + " " + rep.RDAP.Name)
+		if (rdapClass == "residential_isp" && rep.BGP.NetworkClass == "datacenter") ||
+			(rdapClass == "datacenter" && rep.BGP.NetworkClass == "residential_isp") {
+			rep.Anomalies = append(rep.Anomalies, "leased_subnet_candidate")
+		}
+	}
+
+	// Ethics Gate: stop deep host pivoting on consumer residential/mobile exits by default.
+	if (rep.BGP.NetworkClass == "residential_isp" || rep.BGP.NetworkClass == "mobile") && !opts.ForceDeep {
+		rep.Role = "residential_exit"
+		rep.Confidence = "high"
+		rep.DeepPivotSkipped = "residential_or_mobile_ethics_gate"
+		return rep, nil
+	}
+
+	// Stage 2A: Passive reverse DNS
+	if t.rdnsLookup != nil {
+		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		names, err := t.rdnsLookup(rctx, ip.String())
+		cancel()
+		if err == nil && len(names) > 0 {
+			rep.SourcesQueried = append(rep.SourcesQueried, "passive-rdns")
+			for _, n := range names {
+				clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(n)), ".")
+				if clean != "" {
+					rep.ReverseDNS = append(rep.ReverseDNS, clean)
+				}
+			}
+		}
+	}
+
+	// Stage 2B: Shodan InternetDB (passive pre-indexed ports, hostnames, tags, CPEs)
+	if idb, err := t.fetchInternetDB(ctx, ip.String()); err == nil {
+		rep.SourcesQueried = append(rep.SourcesQueried, "shodan-internetdb")
+		rep.InternetDB = idb
+		if hasProxySignals(idb) {
+			rep.Anomalies = append(rep.Anomalies, "proxy_ports_or_tags_exposed")
+		}
+	} else {
+		rep.Warnings = append(rep.Warnings, "shodan-internetdb: "+err.Error())
+	}
+
+	// Stage 2C: Extract non-generic operator domains and pivot via Certificate Transparency (crt.sh)
+	var allHostnames []string
+	allHostnames = append(allHostnames, rep.ReverseDNS...)
+	if rep.InternetDB != nil {
+		allHostnames = append(allHostnames, rep.InternetDB.Hostnames...)
+	}
+	rep.OperatorDomains = extractOperatorDomains(allHostnames)
+
+	if !opts.SkipCT && len(rep.OperatorDomains) > 0 {
+		seenCT := make(map[string]struct{})
+		for i, dom := range rep.OperatorDomains {
+			if i >= 2 { // bound upstream CT queries to top 2 operator domains
+				break
+			}
+			subs, err := t.fetchCrtSh(ctx, dom, opts.MaxCTDomains)
+			if err != nil {
+				rep.Warnings = append(rep.Warnings, "crt.sh("+dom+"): "+err.Error())
+				continue
+			}
+			if i == 0 {
+				rep.SourcesQueried = append(rep.SourcesQueried, "crt.sh")
+			}
+			for _, s := range subs {
+				seenCT[s] = struct{}{}
+			}
+		}
+		for s := range seenCT {
+			rep.CTSubdomains = append(rep.CTSubdomains, s)
+		}
+		sort.Strings(rep.CTSubdomains)
+		if len(rep.CTSubdomains) > opts.MaxCTDomains {
+			rep.CTSubdomains = rep.CTSubdomains[:opts.MaxCTDomains]
+		}
+	}
+
+	// Final attribution classification
+	switch {
+	case rep.InternetDB != nil && hasProxySignals(rep.InternetDB):
+		rep.Role = "proxy_gateway_candidate"
+		rep.Confidence = "high"
+	case len(rep.OperatorDomains) > 0 || len(rep.CTSubdomains) > 0:
+		rep.Role = "operator_infra_candidate"
+		rep.Confidence = "medium"
+	default:
+		rep.Role = "datacenter_host"
+		rep.Confidence = "medium"
+	}
+
+	return rep, nil
+}
+
+func (t *Tracer) fetchJSON(ctx context.Context, targetURL string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "ariadne-passive-osint/1.0")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := t.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	limited := io.LimitReader(resp.Body, maxUpstreamBodyBytes)
+	return json.NewDecoder(limited).Decode(out)
+}
+
+func (t *Tracer) fetchRIPENetworkInfo(ctx context.Context, ip string) (string, []string, error) {
+	var body struct {
+		Data struct {
+			Prefix string   `json:"prefix"`
+			ASNs   []string `json:"asns"`
+		} `json:"data"`
+	}
+	u := t.ripeBase + "network-info/data.json?resource=" + url.QueryEscape(ip)
+	if err := t.fetchJSON(ctx, u, &body); err != nil {
+		return "", nil, err
+	}
+	return body.Data.Prefix, body.Data.ASNs, nil
+}
+
+func (t *Tracer) fetchRIPEAbuse(ctx context.Context, ip string) (string, error) {
+	var body struct {
+		Data struct {
+			AbuseContacts struct {
+				Email string `json:"email"`
+			} `json:"abuse_contacts"`
+		} `json:"data"`
+	}
+	u := t.ripeBase + "abuse-contact-finder/data.json?resource=" + url.QueryEscape(ip)
+	if err := t.fetchJSON(ctx, u, &body); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(body.Data.AbuseContacts.Email), nil
+}
+
+func (t *Tracer) fetchRDAP(ctx context.Context, ip string) (*RDAPSummary, error) {
+	var raw struct {
+		Handle   string `json:"handle"`
+		Name     string `json:"name"`
+		Country  string `json:"country"`
+		Events   []struct {
+			Action string `json:"eventAction"`
+			Date   string `json:"eventDate"`
+		} `json:"events"`
+		Entities []struct {
+			Roles      []string `json:"roles"`
+			VCardArray []any    `json:"vcardArray"`
+		} `json:"entities"`
+	}
+	if err := t.fetchJSON(ctx, t.rdapBase+url.PathEscape(ip), &raw); err != nil {
+		return nil, err
+	}
+	sum := &RDAPSummary{
+		Handle:  strings.TrimSpace(raw.Handle),
+		Name:    strings.TrimSpace(raw.Name),
+		Country: strings.TrimSpace(raw.Country),
+	}
+	for _, ev := range raw.Events {
+		if strings.EqualFold(ev.Action, "registration") {
+			sum.RegisteredAt = ev.Date
+			break
+		}
+	}
+	emailSet := make(map[string]struct{})
+	for _, ent := range raw.Entities {
+		fn, emails := parseVCard(ent.VCardArray)
+		if sum.OrgName == "" && fn != "" {
+			sum.OrgName = fn
+		}
+		for _, em := range emails {
+			emailSet[em] = struct{}{}
+		}
+	}
+	for em := range emailSet {
+		sum.AbuseEmails = append(sum.AbuseEmails, em)
+	}
+	sort.Strings(sum.AbuseEmails)
+	return sum, nil
+}
+
+func parseVCard(vcard []any) (string, []string) {
+	if len(vcard) < 2 {
+		return "", nil
+	}
+	entries, ok := vcard[1].([]any)
+	if !ok {
+		return "", nil
+	}
+	var fn string
+	var emails []string
+	for _, item := range entries {
+		row, ok := item.([]any)
+		if !ok || len(row) < 4 {
+			continue
+		}
+		key, _ := row[0].(string)
+		val, _ := row[3].(string)
+		val = strings.TrimSpace(val)
+		if val == "" {
+			continue
+		}
+		switch strings.ToLower(key) {
+		case "fn":
+			if fn == "" {
+				fn = val
+			}
+		case "email":
+			emails = append(emails, strings.ToLower(val))
+		}
+	}
+	return fn, emails
+}
+
+func (t *Tracer) fetchInternetDB(ctx context.Context, ip string) (*InternetDBSummary, error) {
+	var raw struct {
+		Ports     []int    `json:"ports"`
+		Hostnames []string `json:"hostnames"`
+		CPEs      []string `json:"cpes"`
+		Tags      []string `json:"tags"`
+		Vulns     []string `json:"vulns"`
+	}
+	if err := t.fetchJSON(ctx, t.internetDBURL+url.PathEscape(ip), &raw); err != nil {
+		return nil, err
+	}
+	sort.Ints(raw.Ports)
+	sort.Strings(raw.Hostnames)
+	sort.Strings(raw.Tags)
+	return &InternetDBSummary{
+		Ports:     raw.Ports,
+		Hostnames: raw.Hostnames,
+		CPEs:      raw.CPEs,
+		Tags:      raw.Tags,
+		VulnCount: len(raw.Vulns),
+	}, nil
+}
+
+func (t *Tracer) fetchCrtSh(ctx context.Context, domain string, limit int) ([]string, error) {
+	if !isSafeDomain(domain) {
+		return nil, errors.New("invalid domain")
+	}
+	var rows []struct {
+		NameValue string `json:"name_value"`
+	}
+	u := t.crtshBase + "?q=" + url.QueryEscape("%."+domain) + "&output=json"
+	if err := t.fetchJSON(ctx, u, &rows); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{})
+	for _, r := range rows {
+		for _, line := range strings.Split(r.NameValue, "\n") {
+			name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(line)), "*.")
+			if name != "" && isSafeDomain(name) {
+				seen[name] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func hasProxySignals(idb *InternetDBSummary) bool {
+	if idb == nil {
+		return false
+	}
+	for _, tag := range idb.Tags {
+		lt := strings.ToLower(tag)
+		if lt == "proxy" || lt == "vpn" || lt == "tor" || lt == "scanner" {
+			return true
+		}
+	}
+	proxyPorts := map[int]bool{1080: true, 3128: true, 8080: true, 8118: true, 8888: true, 9050: true}
+	for _, p := range idb.Ports {
+		if proxyPorts[p] {
+			return true
+		}
+	}
+	return false
+}
+
+// Generic hosting/cloud provider rDNS zones are skipped during CT pivoting to avoid noisy multi-tenant results.
+var genericProviderZones = []string{
+	"amazonaws.com", "googleusercontent.com", "cloudapp.net", "azure.com",
+	"leaseweb.net", "leaseweb.com", "hetzner.de", "your-server.de",
+	"digitalocean.com", "linodeusercontent.com", "vultrusercontent.com",
+	"ovh.net", "ovh.ca", "contaboserver.net", "cloudfront.net",
+	"scalaxy.net", "akamai.net", "akamaitechnologies.com",
+}
+
+func extractOperatorDomains(hostnames []string) []string {
+	seen := make(map[string]struct{})
+	for _, h := range hostnames {
+		h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+		if !isSafeDomain(h) {
+			continue
+		}
+		isGeneric := false
+		for _, g := range genericProviderZones {
+			if h == g || strings.HasSuffix(h, "."+g) {
+				isGeneric = true
+				break
+			}
+		}
+		if isGeneric {
+			continue
+		}
+		parts := strings.Split(h, ".")
+		if len(parts) < 2 {
+			continue
+		}
+		base := parts[len(parts)-2] + "." + parts[len(parts)-1]
+		// Preserve common two-part ccSLDs (e.g. co.uk, com.br)
+		if len(parts) >= 3 && (parts[len(parts)-2] == "co" || parts[len(parts)-2] == "com" || parts[len(parts)-2] == "net" || parts[len(parts)-2] == "org") && len(parts[len(parts)-1]) == 2 {
+			base = parts[len(parts)-3] + "." + base
+		}
+		seen[base] = struct{}{}
+	}
+	out := make([]string, 0, len(seen))
+	for d := range seen {
+		out = append(out, d)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func isSafeDomain(d string) bool {
+	if len(d) < 3 || len(d) > 253 || !strings.Contains(d, ".") {
+		return false
+	}
+	for i := 0; i < len(d); i++ {
+		c := d[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}

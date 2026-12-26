@@ -158,23 +158,26 @@ func (s *Sensor) handleRoot(w http.ResponseWriter, r *http.Request) {
 		}
 		httpFP := fingerprint.ComputeJA4H(r, tlsInfo)
 		botStatus := s.verifier.Classify(r.Context(), clientIP, httpFP.ClaimedBot, httpFP.SpoofSignals)
+		leakedPrefixes, leakedRaw := s.extractLeakedForLog(r, clientIP)
 		setSecurityHeaders(w)
 		http.NotFound(w, r)
 		s.emit(clientIP, telemetry.Event{
-			Timestamp:     now,
-			Method:        r.Method,
-			Path:          truncatePath(r.URL.Path),
-			Status:        http.StatusNotFound,
-			UserAgent:     truncateUA(r.UserAgent()),
-			JA4:           tlsInfo.JA4,
-			JA4H:          httpFP.JA4H,
-			TLSVersion:    tlsInfo.TLSVersion,
-			ALPN:          tlsInfo.ALPN,
-			ClaimedBot:    httpFP.ClaimedBot,
-			BotStatus:     string(botStatus),
-			ProbeCategory: fingerprint.ClassifyProbeCategory(r.Method, r.URL.Path, s.cfg.BasePath),
-			SpoofSignals:  httpFP.SpoofSignals,
-			Action:        "probe_404",
+			Timestamp:      now,
+			Method:         r.Method,
+			Path:           truncatePath(r.URL.Path),
+			Status:         http.StatusNotFound,
+			UserAgent:      truncateUA(r.UserAgent()),
+			JA4:            tlsInfo.JA4,
+			JA4H:           httpFP.JA4H,
+			TLSVersion:     tlsInfo.TLSVersion,
+			ALPN:           tlsInfo.ALPN,
+			ClaimedBot:     httpFP.ClaimedBot,
+			BotStatus:      string(botStatus),
+			ProbeCategory:  fingerprint.ClassifyProbeCategory(r.Method, r.URL.Path, s.cfg.BasePath),
+			LeakedPrefixes: leakedPrefixes,
+			LeakedRawIPs:   leakedRaw,
+			SpoofSignals:   httpFP.SpoofSignals,
+			Action:         "probe_404",
 		})
 		return
 	}
@@ -205,6 +208,7 @@ func (s *Sensor) handleLabyrinth(w http.ResponseWriter, r *http.Request) {
 	botStatus := s.verifier.Classify(r.Context(), clientIP, httpFP.ClaimedBot, httpFP.SpoofSignals)
 
 	probeCat := fingerprint.ClassifyProbeCategory(r.Method, r.URL.Path, s.cfg.BasePath)
+	leakedPrefixes, leakedRaw := s.extractLeakedForLog(r, clientIP)
 	setSecurityHeaders(w)
 
 	// Verified official crawlers (e.g. genuine Meta AS32934 / Googlebot / Bingbot) are cleanly
@@ -260,24 +264,47 @@ func (s *Sensor) handleLabyrinth(w http.ResponseWriter, r *http.Request) {
 	n, _ := w.Write([]byte(page.HTML))
 
 	s.emit(clientIP, telemetry.Event{
-		Timestamp:     now,
-		Method:        r.Method,
-		Path:          truncatePath(r.URL.Path),
-		Depth:         page.Depth,
-		Status:        http.StatusOK,
-		ResponseByte:  n,
-		BallastBytes:  page.BallastBytes,
-		UserAgent:     truncateUA(r.UserAgent()),
-		JA4:           tlsInfo.JA4,
-		JA4H:          httpFP.JA4H,
-		TLSVersion:    tlsInfo.TLSVersion,
-		ALPN:          tlsInfo.ALPN,
-		ClaimedBot:    httpFP.ClaimedBot,
-		BotStatus:     string(botStatus),
-		ProbeCategory: probeCat,
-		SpoofSignals:  httpFP.SpoofSignals,
-		Action:        "labyrinth",
+		Timestamp:      now,
+		Method:         r.Method,
+		Path:           truncatePath(r.URL.Path),
+		Depth:          page.Depth,
+		Status:         http.StatusOK,
+		ResponseByte:   n,
+		BallastBytes:   page.BallastBytes,
+		UserAgent:      truncateUA(r.UserAgent()),
+		JA4:            tlsInfo.JA4,
+		JA4H:           httpFP.JA4H,
+		TLSVersion:     tlsInfo.TLSVersion,
+		ALPN:           tlsInfo.ALPN,
+		ClaimedBot:     httpFP.ClaimedBot,
+		BotStatus:      string(botStatus),
+		ProbeCategory:  probeCat,
+		LeakedPrefixes: leakedPrefixes,
+		LeakedRawIPs:   leakedRaw,
+		SpoofSignals:   httpFP.SpoofSignals,
+		Action:         "labyrinth",
 	})
+}
+
+func (s *Sensor) extractLeakedForLog(r *http.Request, clientIP netip.Addr) ([]string, []string) {
+	addrs := fingerprint.ExtractLeakedIPs(r, clientIP)
+	if len(addrs) == 0 {
+		return nil, nil
+	}
+	var prefixes, raws []string
+	seenPrefix := make(map[string]struct{})
+	for _, a := range addrs {
+		if s.isTrustedProxy(a) {
+			continue
+		}
+		raws = append(raws, a.String())
+		p := telemetry.TruncatePrefix(a)
+		if _, ok := seenPrefix[p]; !ok {
+			seenPrefix[p] = struct{}{}
+			prefixes = append(prefixes, p)
+		}
+	}
+	return prefixes, raws
 }
 
 func (s *Sensor) emit(ip netip.Addr, ev telemetry.Event) {
