@@ -215,7 +215,7 @@ func runTrace(args []string) error {
 	fs := flag.NewFlagSet("trace", flag.ContinueOnError)
 	targetIP := fs.String("ip", "", "Single public unicast IPv4/IPv6 address to trace passively")
 	targetIPs := fs.String("ips", "", "Comma-separated public IPs to trace and cluster across ASNs")
-	ipFile := fs.String("file", "", "Path to newline/comma-separated file of public IPs to trace")
+	ipFile := fs.String("file", "", "Path to newline/comma-separated file of public IPs (optional '<ip> <campaign_sig>' per line)")
 	concurrency := fs.Int("concurrency", 8, "Concurrent passive lookup workers (1..16)")
 	skipCT := fs.Bool("skip-ct", false, "Skip crt.sh Certificate Transparency pivot")
 	forceDeep := fs.Bool("force-deep", false, "Override residential/mobile ethics gate (use only for authorized lab targets)")
@@ -224,10 +224,14 @@ func runTrace(args []string) error {
 		return err
 	}
 
+	type traceTarget struct {
+		ip          string
+		campaignSig string
+	}
 	seen := make(map[string]struct{})
-	var ipList []string
-	addIP := func(raw string) {
-		v := strings.TrimSpace(raw)
+	var targets []traceTarget
+	addTarget := func(rawIP, sig string) {
+		v := strings.TrimSpace(rawIP)
 		if v == "" || strings.HasPrefix(v, "#") {
 			return
 		}
@@ -235,11 +239,11 @@ func runTrace(args []string) error {
 			return
 		}
 		seen[v] = struct{}{}
-		ipList = append(ipList, v)
+		targets = append(targets, traceTarget{ip: v, campaignSig: strings.TrimSpace(sig)})
 	}
-	addIP(*targetIP)
+	addTarget(*targetIP, "")
 	for _, item := range strings.Split(*targetIPs, ",") {
-		addIP(item)
+		addTarget(item, "")
 	}
 	if strings.TrimSpace(*ipFile) != "" {
 		raw, err := os.ReadFile(*ipFile)
@@ -250,12 +254,25 @@ func runTrace(args []string) error {
 			if idx := strings.IndexByte(line, '#'); idx >= 0 {
 				line = line[:idx]
 			}
-			for _, item := range strings.Split(line, ",") {
-				addIP(item)
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			if strings.Contains(line, ",") {
+				for _, item := range strings.Split(line, ",") {
+					addTarget(item, "")
+				}
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				addTarget(fields[0], fields[1])
+			} else if len(fields) == 1 {
+				addTarget(fields[0], "")
 			}
 		}
 	}
-	if len(ipList) == 0 {
+	if len(targets) == 0 {
 		return fmt.Errorf("missing required --ip, --ips, or --file flag")
 	}
 	workers := *concurrency
@@ -267,25 +284,27 @@ func runTrace(args []string) error {
 	}
 
 	tr := osint.NewTracer()
-	opts := osint.TraceOptions{
+	baseOpts := osint.TraceOptions{
 		SkipCT:    *skipCT,
 		ForceDeep: *forceDeep,
 	}
 
-	reports := make([]osint.TraceReport, len(ipList))
-	errs := make([]error, len(ipList))
+	reports := make([]osint.TraceReport, len(targets))
+	errs := make([]error, len(targets))
 	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
-	for i, ip := range ipList {
+	for i, tgt := range targets {
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(idx int, addr string) {
+		go func(idx int, t traceTarget) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			rep, err := tr.Trace(context.Background(), addr, opts)
+			opts := baseOpts
+			opts.CampaignSig = t.campaignSig
+			rep, err := tr.Trace(context.Background(), t.ip, opts)
 			reports[idx] = rep
 			errs[idx] = err
-		}(i, ip)
+		}(i, tgt)
 	}
 	wg.Wait()
 	for _, err := range errs {
@@ -313,6 +332,9 @@ func runTrace(args []string) error {
 		}
 		fmt.Printf("=== Ariadne Passive Base-Attribution Trace ===\n")
 		fmt.Printf("Target IP:      %s\n", rep.TargetIP)
+		if rep.CampaignSig != "" {
+			fmt.Printf("Campaign Sig:   %s\n", rep.CampaignSig)
+		}
 		fmt.Printf("Attribution:    %s (confidence: %s)\n", rep.Role, rep.Confidence)
 		fmt.Printf("BGP / ASN:      %s | %s | class=%s | org=%s\n", rep.BGP.ASN, rep.BGP.Country, rep.BGP.NetworkClass, rep.BGP.OrgName)
 		if rep.RIPEPrefix != "" || rep.RIPEAbuseEmail != "" {

@@ -23,9 +23,10 @@ const (
 
 // TraceOptions configures a passive infrastructure attribution lookup.
 type TraceOptions struct {
-	SkipCT       bool // skip crt.sh Certificate Transparency lookup
-	ForceDeep    bool // override residential ethics-gate only for authorized lab targets
-	MaxCTDomains int  // cap distinct CT subdomains returned (default 20)
+	SkipCT       bool   // skip crt.sh Certificate Transparency lookup
+	ForceDeep    bool   // override residential ethics-gate only for authorized lab targets
+	MaxCTDomains int    // cap distinct CT subdomains returned (default 20)
+	CampaignSig  string // optional behavioral request/path hash from log analysis for cross-ASN clustering
 }
 
 // RDAPSummary contains registry ownership fields extracted from RDAP.
@@ -64,7 +65,8 @@ type TraceReport struct {
 	RIPEPrefix        string                 `json:"ripe_prefix,omitempty"`
 	RIPEAbuseEmail    string                 `json:"ripe_abuse_email,omitempty"`
 	RDAP              *RDAPSummary           `json:"rdap,omitempty"`
-	Anomalies         []string               `json:"anomalies,omitempty"` // geo_drift | multi_country_arbitrage | freemail_abuse_contact | leased_subnet_candidate | proxy_ports_or_tags_exposed | tiny_isolated_asn | stale_dns_ip_reuse
+	Anomalies         []string               `json:"anomalies,omitempty"` // geo_drift | multi_country_arbitrage | freemail_abuse_contact | abuse_proxy_service | leased_subnet_candidate | proxy_ports_or_tags_exposed | tiny_isolated_asn | peeringdb_absent | fresh_rdap_prefix | stale_dns_ip_reuse | compromised_host_candidate
+	CampaignSig       string                 `json:"campaign_sig,omitempty"`
 	DeepPivotSkipped  string                 `json:"deep_pivot_skipped,omitempty"`
 	ReverseDNS        []string               `json:"reverse_dns,omitempty"`
 	InternetDB        *InternetDBSummary     `json:"internetdb,omitempty"`
@@ -100,6 +102,9 @@ type Tracer struct {
 	gleifCache     map[string][]CorporateEntity
 	crtshCache     map[string][]string
 	dnsCache       map[string][]string
+
+	crtshMu   sync.Mutex
+	crtshLast time.Time
 }
 
 // NewTracer creates a passive Tracer wired to public, API-key-free OSINT endpoints.
@@ -144,9 +149,10 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 	}
 
 	rep := TraceReport{
-		TargetIP:   ip.String(),
-		Role:       "datacenter_host",
-		Confidence: "low",
+		TargetIP:    ip.String(),
+		Role:        "datacenter_host",
+		Confidence:  "low",
+		CampaignSig: strings.TrimSpace(opts.CampaignSig),
 	}
 
 	// Stage 1A: Passive BGP via Team Cymru DNS
@@ -220,12 +226,27 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 	}
 	if rep.RDAP != nil {
 		allAbuseEmails = append(allAbuseEmails, rep.RDAP.AbuseEmails...)
-	}
-	for _, em := range allAbuseEmails {
-		if isFreemailAddress(em) {
-			rep.Anomalies = append(rep.Anomalies, "freemail_abuse_contact")
-			break
+		if isFreshRDAP(rep.RDAP.RegisteredAt, time.Now().UTC()) {
+			rep.Anomalies = append(rep.Anomalies, "fresh_rdap_prefix")
 		}
+	}
+	foundFreemail, foundAbuseProxy, foundCommercialVPN := false, false, false
+	for _, em := range allAbuseEmails {
+		if !foundFreemail && isFreemailAddress(em) {
+			rep.Anomalies = append(rep.Anomalies, "freemail_abuse_contact")
+			foundFreemail = true
+		}
+		if !foundAbuseProxy && isAbuseProxyAddress(em) {
+			rep.Anomalies = append(rep.Anomalies, "abuse_proxy_service")
+			foundAbuseProxy = true
+		}
+		if isCommercialVPNAbuse(em) {
+			foundCommercialVPN = true
+		}
+	}
+	// Commercial VPN exits (e.g. PrivadoVPN/Mullvad hosted on ISP-named networks) are infrastructure, not private homes.
+	if foundCommercialVPN && rep.BGP.NetworkClass == "residential_isp" {
+		rep.BGP.NetworkClass = "datacenter"
 	}
 
 	// Ethics Gate: stop deep host pivoting on consumer residential/mobile exits by default.
@@ -345,9 +366,13 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 				rep.Anomalies = append(rep.Anomalies, "tiny_isolated_asn")
 			}
 		}
-		if pdb, err := t.fetchPeeringDB(ctx, rep.BGP.ASN); err == nil && pdb != nil {
+		if pdb, err := t.fetchPeeringDB(ctx, rep.BGP.ASN); err == nil {
 			rep.SourcesQueried = append(rep.SourcesQueried, "peeringdb")
-			rep.PeeringDB = pdb
+			if pdb != nil {
+				rep.PeeringDB = pdb
+			} else if rep.ASNFootprint != nil && rep.ASNFootprint.AnnouncedPrefixCount > 0 && rep.ASNFootprint.AnnouncedPrefixCount <= 100 {
+				rep.Anomalies = append(rep.Anomalies, "peeringdb_absent")
+			}
 		}
 	}
 
@@ -375,6 +400,10 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 					"UK Companies House: https://find-and-update.company-information.service.gov.uk/search?q="+url.QueryEscape(cand))
 			}
 		}
+	}
+
+	if hasCompromisedHostSignals(rep) {
+		rep.Anomalies = append(rep.Anomalies, "compromised_host_candidate")
 	}
 
 	// Final attribution classification (require live DNS verification when hostnames were checked)
@@ -562,6 +591,24 @@ func (t *Tracer) fetchCrtSh(ctx context.Context, domain string, limit int) ([]st
 		return append([]string(nil), cached[:n]...), nil
 	}
 	t.cacheMu.Unlock()
+
+	// Polite rate-limit for remote crt.sh to prevent 503 bursts under concurrent batches
+	if !strings.Contains(t.crtshBase, "127.0.0.1") && !strings.Contains(t.crtshBase, "localhost") {
+		t.crtshMu.Lock()
+		wait := 800*time.Millisecond - time.Since(t.crtshLast)
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				t.crtshMu.Unlock()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		t.crtshLast = time.Now()
+		t.crtshMu.Unlock()
+	}
 
 	var rows []struct {
 		NameValue string `json:"name_value"`
@@ -761,7 +808,8 @@ func isFreemailAddress(email string) bool {
 		"gmail.com", "googlemail.com", "proton.me", "protonmail.com", "pm.me",
 		"yandex.ru", "yandex.com", "mail.ru", "outlook.com", "hotmail.com",
 		"yahoo.com", "tutanota.com", "tuta.io", "tuta.com", "gmx.de", "gmx.net",
-		"web.de", "icloud.com",
+		"web.de", "icloud.com", "atomicmail.io", "cock.li", "riseup.net",
+		"mailfence.com", "startmail.com", "skiff.com",
 	} {
 		if dom == f {
 			return true
@@ -770,9 +818,81 @@ func isFreemailAddress(email string) bool {
 	return false
 }
 
-// InfraCluster links multiple traced IPs across distinct ASNs via shared RDAP/abuse/domain anchors.
+func isAbuseProxyAddress(email string) bool {
+	at := strings.LastIndex(email, "@")
+	if at < 0 {
+		return false
+	}
+	dom := strings.ToLower(strings.TrimSpace(email[at+1:]))
+	for _, p := range []string{"abuseradar.com", "abuse-contact.com"} {
+		if dom == p {
+			return true
+		}
+	}
+	return false
+}
+
+func isCommercialVPNAbuse(email string) bool {
+	at := strings.LastIndex(email, "@")
+	if at < 0 {
+		return false
+	}
+	dom := strings.ToLower(strings.TrimSpace(email[at+1:]))
+	for _, v := range []string{
+		"privadovpn.com", "mullvad.net", "nordvpn.com", "protonvpn.com",
+		"surfshark.com", "expressvpn.com", "ivpn.net", "privateinternetaccess.com",
+		"cyberghostvpn.com", "windscribe.com",
+	} {
+		if dom == v || strings.HasSuffix(dom, "."+v) {
+			return true
+		}
+	}
+	return strings.Contains(dom, "vpn.") || strings.Contains(dom, "vpn-")
+}
+
+func isFreshRDAP(registeredAt string, now time.Time) bool {
+	s := strings.TrimSpace(registeredAt)
+	if s == "" {
+		return false
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02"} {
+		if ts, err := time.Parse(layout, s); err == nil {
+			age := now.Sub(ts)
+			return age >= 0 && age < 540*24*time.Hour // < ~18 months
+		}
+	}
+	return false
+}
+
+func hasCompromisedHostSignals(rep TraceReport) bool {
+	if len(rep.VerifiedDomains) == 0 || rep.InternetDB == nil {
+		return false
+	}
+	if rep.InternetDB.VulnCount >= 3 {
+		return true
+	}
+	sensitivePorts := map[int]bool{
+		3306: true, 5432: true, 6379: true, 9200: true, 27017: true, 3389: true, 10250: true,
+	}
+	for _, p := range rep.InternetDB.Ports {
+		if sensitivePorts[p] {
+			return true
+		}
+	}
+	return false
+}
+
+var majorTransitASNs = map[string]bool{
+	"AS174": true, "AS2914": true, "AS1299": true, "AS3356": true,
+	"AS6939": true, "AS6453": true, "AS3257": true, "AS6762": true,
+	"AS15169": true, "AS396982": true, "AS19527": true, "AS7018": true,
+	"AS3320": true, "AS1239": true, "AS5511": true, "AS1273": true,
+	"AS6461": true, "AS9002": true,
+}
+
+// InfraCluster links multiple traced IPs across distinct ASNs via shared RDAP/abuse/domain/upstream/campaign anchors.
 type InfraCluster struct {
-	AnchorType string   `json:"anchor_type"` // abuse_email | rdap_netname_prefix | rdap_org | operator_domain | asn
+	AnchorType string   `json:"anchor_type"` // abuse_email | rdap_netname_prefix | operator_domain | shared_upstream | behavioral_campaign | asn
 	Anchor     string   `json:"anchor"`
 	IPs        []string `json:"ips"`
 	ASNs       []string `json:"asns,omitempty"`
@@ -833,11 +953,30 @@ func ClusterTraces(reports []TraceReport) []InfraCluster {
 		for _, dom := range doms {
 			add("operator_domain", dom, r.TargetIP, r.BGP.ASN)
 		}
+		if r.CampaignSig != "" {
+			add("behavioral_campaign", r.CampaignSig, r.TargetIP, r.BGP.ASN)
+		}
+		if r.ASNFootprint != nil {
+			for _, u := range r.ASNFootprint.Upstreams {
+				if u.ASN == "" || majorTransitASNs[strings.ToUpper(u.ASN)] {
+					continue
+				}
+				label := u.ASN
+				if u.OrgName != "" {
+					label = u.ASN + " (" + u.OrgName + ")"
+				}
+				add("shared_upstream", label, r.TargetIP, r.BGP.ASN)
+			}
+		}
 	}
 
 	var out []InfraCluster
 	for _, b := range buckets {
 		if len(b.ips) < 2 {
+			continue
+		}
+		// Shared upstream clusters are only meaningful when linking >=2 distinct customer ASNs.
+		if b.anchorType == "shared_upstream" && len(b.asns) < 2 {
 			continue
 		}
 		ips := make([]string, 0, len(b.ips))

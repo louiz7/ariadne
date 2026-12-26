@@ -266,3 +266,125 @@ func TestTracerDetectsStaleDNSIPReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestTracerDetectsNewBulletproofCompromisedAndCrossASNSignals(t *testing.T) {
+	rdapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"handle":"NET-NEW","name":"FRESH-HOST","country":"GB","events":[{"eventAction":"registration","eventDate":"2026-06-01T00:00:00Z"}],"entities":[{"vcardArray":["vcard",[["fn",{},"text","BestDC"],["email",{},"text","abuse@atomicmail.io"],["email",{},"text","report@abuseradar.com"]]]}]}`))
+	}))
+	defer rdapSrv.Close()
+
+	ripeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "abuse"):
+			_, _ = w.Write([]byte(`{"data":{"abuse_contacts":["abuse@atomicmail.io"]}}`))
+		case strings.Contains(r.URL.Path, "announced-prefixes"):
+			_, _ = w.Write([]byte(`{"data":{"prefixes":[{"prefix":"198.51.100.0/24"}]}}`))
+		case strings.Contains(r.URL.Path, "asn-neighbours"):
+			_, _ = w.Write([]byte(`{"data":{"neighbours":[{"asn":202425,"type":"left","power":50}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"data":{"prefix":"198.51.100.0/24","asns":["64520"]}}`))
+		}
+	}))
+	defer ripeSrv.Close()
+
+	pdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer pdbSrv.Close()
+
+	idbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ports":[22,80,443,5432],"hostnames":["shop.example-victim.de"],"tags":[],"vulns":["CVE-2024-0001","CVE-2024-0002","CVE-2024-0003"]}`))
+	}))
+	defer idbSrv.Close()
+
+	tr := NewTracer()
+	tr.rdapBase = rdapSrv.URL + "/"
+	tr.ripeBase = ripeSrv.URL + "/"
+	tr.peeringDBBase = pdbSrv.URL + "/"
+	tr.internetDBURL = idbSrv.URL + "/"
+	tr.gleifBase = pdbSrv.URL + "/"
+	tr.rdnsLookup = nil
+	tr.forwardDNSLookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("198.51.100.20")}, nil
+	}
+	tr.bgp.cache["198.51.100.20"] = ASNInfo{ASN: "AS64520", Country: "GB", OrgName: "Example Mini Host Ltd, GB", NetworkClass: "datacenter"}
+
+	rep, err := tr.Trace(context.Background(), "198.51.100.20", TraceOptions{SkipCT: true, CampaignSig: "vite-rce-a1"})
+	if err != nil {
+		t.Fatalf("trace: %v", err)
+	}
+	got := make(map[string]bool)
+	for _, a := range rep.Anomalies {
+		got[a] = true
+	}
+	for _, want := range []string{
+		"freemail_abuse_contact",
+		"abuse_proxy_service",
+		"fresh_rdap_prefix",
+		"peeringdb_absent",
+		"tiny_isolated_asn",
+		"compromised_host_candidate",
+	} {
+		if !got[want] {
+			t.Fatalf("expected anomaly %q in %v", want, rep.Anomalies)
+		}
+	}
+
+	// Commercial VPN abuse contact overrides residential_isp before ethics gate
+	vpnRipe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "abuse") {
+			_, _ = w.Write([]byte(`{"data":{"abuse_contacts":["abuse@privadovpn.com"]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"prefix":"198.51.100.0/24","asns":["34343"]}}`))
+	}))
+	defer vpnRipe.Close()
+	vpnTr := NewTracer()
+	vpnTr.rdapBase = pdbSrv.URL + "/"
+	vpnTr.ripeBase = vpnRipe.URL + "/"
+	vpnTr.internetDBURL = pdbSrv.URL + "/"
+	vpnTr.peeringDBBase = pdbSrv.URL + "/"
+	vpnTr.gleifBase = pdbSrv.URL + "/"
+	vpnTr.rdnsLookup = nil
+	vpnTr.bgp.cache["198.51.100.99"] = ASNInfo{ASN: "AS34343", Country: "NL", OrgName: "Eweka Internet Services B.V., NL", NetworkClass: "residential_isp"}
+	vpnRep, err := vpnTr.Trace(context.Background(), "198.51.100.99", TraceOptions{SkipCT: true})
+	if err != nil {
+		t.Fatalf("trace vpn: %v", err)
+	}
+	if vpnRep.DeepPivotSkipped != "" || vpnRep.BGP.NetworkClass != "datacenter" {
+		t.Fatalf("expected commercial VPN override to bypass residential gate, got class=%q skipped=%q", vpnRep.BGP.NetworkClass, vpnRep.DeepPivotSkipped)
+	}
+
+	// Cross-ASN shared_upstream (non-Tier1 only) and behavioral_campaign clustering
+	clusters := ClusterTraces([]TraceReport{
+		{
+			TargetIP:     "198.51.100.1",
+			BGP:          ASNInfo{ASN: "AS216014"},
+			CampaignSig:  "wp-ai-scan-01",
+			ASNFootprint: &ASNFootprint{Upstreams: []UpstreamASN{{ASN: "AS174", OrgName: "Cogent"}, {ASN: "AS202425", OrgName: "IP Volume inc, SC"}}},
+		},
+		{
+			TargetIP:     "203.0.113.2",
+			BGP:          ASNInfo{ASN: "AS218785"},
+			CampaignSig:  "wp-ai-scan-01",
+			ASNFootprint: &ASNFootprint{Upstreams: []UpstreamASN{{ASN: "AS174", OrgName: "Cogent"}, {ASN: "AS202425", OrgName: "IP Volume inc, SC"}}},
+		},
+	})
+	foundUpstream, foundCampaign := false, false
+	for _, c := range clusters {
+		if c.AnchorType == "shared_upstream" {
+			if strings.Contains(c.Anchor, "as174") {
+				t.Fatalf("Tier-1 AS174 must not form a shared_upstream cluster: %+v", c)
+			}
+			if c.CrossASN && strings.Contains(c.Anchor, "as202425") {
+				foundUpstream = true
+			}
+		}
+		if c.AnchorType == "behavioral_campaign" && c.CrossASN && c.Anchor == "wp-ai-scan-01" {
+			foundCampaign = true
+		}
+	}
+	if !foundUpstream || !foundCampaign {
+		t.Fatalf("expected both cross-ASN shared_upstream and behavioral_campaign clusters, got %+v", clusters)
+	}
+}
