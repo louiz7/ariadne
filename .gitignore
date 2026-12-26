@@ -6,6 +6,7 @@
 coverage.txt
 
 # Local telemetry & runtime artifacts (never commit real capture logs)
+/ariadne-runs/
 *.jsonl
 *.db
 *.sqlite

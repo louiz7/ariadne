@@ -5,15 +5,18 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/louiz7/ariadne/internal/labyrinth"
 	"github.com/louiz7/ariadne/internal/osint"
 	"github.com/louiz7/ariadne/internal/server"
 	"github.com/louiz7/ariadne/internal/telemetry"
+	"github.com/louiz7/ariadne/internal/ui"
 )
 
 func main() {
@@ -37,6 +40,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "ariadne trace: %v\n", err)
 			os.Exit(1)
 		}
+	case "ui":
+		if err := runUI(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "ariadne ui: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		usage()
 		os.Exit(2)
@@ -49,7 +57,8 @@ func usage() {
 Usage:
   ariadne serve   [flags]   Start the passive HTTP/HTTPS sensor
   ariadne analyze [flags]   Analyze a JSONL telemetry capture (pool size, UA overlaps, ASN, cost)
-  ariadne trace   [flags]   Run multi-stage passive attribution on a public IP (BGP/RDAP/RIPEstat/InternetDB/crt.sh)`)
+  ariadne trace   [flags]   Run multi-stage passive attribution on public IPs (BGP/RDAP/RIPEstat/InternetDB/DNS/CT)
+  ariadne ui      [flags]   Start the local web UI to launch and monitor passive trace runs`)
 }
 
 func runServe(args []string) error {
@@ -215,63 +224,33 @@ func runTrace(args []string) error {
 	fs := flag.NewFlagSet("trace", flag.ContinueOnError)
 	targetIP := fs.String("ip", "", "Single public unicast IPv4/IPv6 address to trace passively")
 	targetIPs := fs.String("ips", "", "Comma-separated public IPs to trace and cluster across ASNs")
-	ipFile := fs.String("file", "", "Path to newline/comma-separated file of public IPs (optional '<ip> <campaign_sig>' per line)")
+	ipFile := fs.String("file", "", "Path to newline/comma-separated file of public IPs (optional '<ip> [campaign_sig] [burst_csv]' per line)")
 	concurrency := fs.Int("concurrency", 8, "Concurrent passive lookup workers (1..16)")
-	skipCT := fs.Bool("skip-ct", false, "Skip crt.sh Certificate Transparency pivot")
+	skipCT := fs.Bool("skip-ct", false, "Skip crt.sh / CertSpotter Certificate Transparency pivot")
 	forceDeep := fs.Bool("force-deep", false, "Override residential/mobile ethics gate (use only for authorized lab targets)")
+	saveDir := fs.String("save", "", "Optional runs directory to persist this run for 'ariadne ui'")
+	runName := fs.String("name", "", "Optional label when saving run via --save")
 	asJSON := fs.Bool("json", false, "Emit machine-readable JSON report")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	type traceTarget struct {
-		ip          string
-		campaignSig string
+	var rawBuf strings.Builder
+	if v := strings.TrimSpace(*targetIP); v != "" {
+		rawBuf.WriteString(v + "\n")
 	}
-	seen := make(map[string]struct{})
-	var targets []traceTarget
-	addTarget := func(rawIP, sig string) {
-		v := strings.TrimSpace(rawIP)
-		if v == "" || strings.HasPrefix(v, "#") {
-			return
-		}
-		if _, ok := seen[v]; ok {
-			return
-		}
-		seen[v] = struct{}{}
-		targets = append(targets, traceTarget{ip: v, campaignSig: strings.TrimSpace(sig)})
-	}
-	addTarget(*targetIP, "")
-	for _, item := range strings.Split(*targetIPs, ",") {
-		addTarget(item, "")
+	if v := strings.TrimSpace(*targetIPs); v != "" {
+		rawBuf.WriteString(v + "\n")
 	}
 	if strings.TrimSpace(*ipFile) != "" {
 		raw, err := os.ReadFile(*ipFile)
 		if err != nil {
 			return err
 		}
-		for _, line := range strings.Split(string(raw), "\n") {
-			if idx := strings.IndexByte(line, '#'); idx >= 0 {
-				line = line[:idx]
-			}
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
-			}
-			if strings.Contains(line, ",") {
-				for _, item := range strings.Split(line, ",") {
-					addTarget(item, "")
-				}
-				continue
-			}
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				addTarget(fields[0], fields[1])
-			} else if len(fields) == 1 {
-				addTarget(fields[0], "")
-			}
-		}
+		rawBuf.Write(raw)
+		rawBuf.WriteByte('\n')
 	}
+	targets := ui.ParseTargetLines(rawBuf.String())
 	if len(targets) == 0 {
 		return fmt.Errorf("missing required --ip, --ips, or --file flag")
 	}
@@ -283,6 +262,7 @@ func runTrace(args []string) error {
 		workers = 16
 	}
 
+	startTime := time.Now()
 	tr := osint.NewTracer()
 	baseOpts := osint.TraceOptions{
 		SkipCT:    *skipCT,
@@ -296,12 +276,13 @@ func runTrace(args []string) error {
 	for i, tgt := range targets {
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(idx int, t traceTarget) {
+		go func(idx int, t ui.TraceInput) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			opts := baseOpts
-			opts.CampaignSig = t.campaignSig
-			rep, err := tr.Trace(context.Background(), t.ip, opts)
+			opts.CampaignSig = t.CampaignSig
+			opts.BurstBuckets = t.BurstBuckets
+			rep, err := tr.Trace(context.Background(), t.IP, opts)
 			reports[idx] = rep
 			errs[idx] = err
 		}(i, tgt)
@@ -313,6 +294,33 @@ func runTrace(args []string) error {
 		}
 	}
 	clusters := osint.ClusterTraces(reports)
+
+	if strings.TrimSpace(*saveDir) != "" {
+		st, err := ui.NewStore(*saveDir)
+		if err != nil {
+			return err
+		}
+		label := strings.TrimSpace(*runName)
+		if label == "" {
+			label = fmt.Sprintf("CLI trace (%d IPs)", len(reports))
+		}
+		rec := ui.RunRecord{
+			ID:         ui.NewRunID(),
+			Name:       label,
+			Status:     "done",
+			CreatedAt:  startTime.UTC().Format(time.RFC3339),
+			FinishedAt: time.Now().UTC().Format(time.RFC3339),
+			DurationMs: time.Since(startTime).Milliseconds(),
+			TotalIPs:   len(reports),
+			Completed:  len(reports),
+			Reports:    reports,
+			Clusters:   clusters,
+		}
+		if err := st.Save(rec); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Saved run %s to %s\n", rec.ID, *saveDir)
+	}
 
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
@@ -409,6 +417,13 @@ func runTrace(args []string) error {
 		if len(rep.VerifiedDomains) > 0 {
 			fmt.Printf("Verified Domains: %s\n", strings.Join(rep.VerifiedDomains, ", "))
 		}
+		if len(rep.DomainIntel) > 0 {
+			fmt.Printf("Domain Intel (Passive DNS):\n")
+			for _, di := range rep.DomainIntel {
+				fmt.Printf("  - [%s] %s | mx=%v | ns=%v | dmarc=%v | saas=%v\n",
+					di.Source, di.Domain, di.MXHosts, di.Nameservers, di.DMARCEmails, di.Verifications)
+			}
+		}
 		if len(rep.OperatorDomains) > 0 {
 			fmt.Printf("Operator Domains: %s\n", strings.Join(rep.OperatorDomains, ", "))
 		}
@@ -432,4 +447,31 @@ func runTrace(args []string) error {
 		}
 	}
 	return nil
+}
+
+func runUI(args []string) error {
+	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
+	addr := fs.String("listen", "127.0.0.1:8787", "Loopback listen address (host:port)")
+	dir := fs.String("dir", "./ariadne-runs", "Directory for saved trace run JSON files")
+	allowRemote := fs.Bool("allow-remote", false, "Allow binding to a non-loopback address (put behind auth/reverse proxy)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !*allowRemote && !ui.IsLoopbackListen(*addr) {
+		return fmt.Errorf("refusing non-loopback --listen %q without --allow-remote (default is 127.0.0.1:8787)", *addr)
+	}
+	store, err := ui.NewStore(*dir)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           ui.NewServer(store, osint.NewTracer()),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	fmt.Printf("Ariadne UI listening on http://%s (runs dir: %s)\n", *addr, *dir)
+	return srv.ListenAndServe()
 }

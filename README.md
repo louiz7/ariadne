@@ -144,24 +144,29 @@ ARIADNE_IP_HASH_SALT="$(openssl rand -hex 32)" \
 # 2) Analyze recorded telemetry (pool size, UA overlaps, carousels, passive /24 ASN, cost model)
 ./ariadne analyze --input capture.jsonl --enrich-asn
 
-# 3) Trace a single public IP or cluster multiple IPs across ASNs passively
-#    (set optional ARIADNE_COMPANIES_HOUSE_API_KEY to also fetch UK directors & PSCs)
+# 3) Trace a single public IP or batch-cluster multiple IPs across ASNs passively
+#    (supports --file with optional '<ip> [campaign_sig] [burst_csv]' and --save for the UI)
 ./ariadne trace --ip 198.51.100.10
-./ariadne trace --ips 198.51.100.10,203.0.113.20 --json
+./ariadne trace --file ips.txt --concurrency 8 --save ./ariadne-runs --json
+
+# 4) Launch the local embedded monitoring UI (binds strictly to 127.0.0.1:8787 by default)
+./ariadne ui --dir ./ariadne-runs
 ```
 
 ### 8. Repository Architecture
 
 ```text
-cmd/ariadne/main.go               CLI entrypoints (`serve`, `analyze`, and `trace`)
+cmd/ariadne/main.go               CLI entrypoints (`serve`, `analyze`, `trace`, and `ui`)
 internal/fingerprint/ja4.go       Raw TLS ClientHello parser (JA4) + non-blocking JA4Listener
 internal/fingerprint/ja4h.go      HTTP header-order fingerprint (JA4H), spoof signals & leaked-IP extraction
 internal/labyrinth/generator.go   Stateless SHA-256 HTML maze + opt-in rate-capped ballast
 internal/osint/botverify.go       Verified crawler CIDRs + optional FCrDNS verifier
 internal/osint/bgp.go             Passive Team Cymru DNS ASN resolver + org classifier
 internal/osint/pool.go            Birthday-paradox pool estimator, UA overlaps, UA carousels, cost matrix
-internal/osint/trace.go           Multi-stage passive base-attribution tracer (RDAP/RIPEstat/InternetDB/crt.sh)
+internal/osint/trace.go           Multi-stage passive attribution tracer, forward-DNS IP-reuse guard & clustering
+internal/osint/pivots.go          Recursive passive DNS intel (MX/NS/SPF/DMARC), CertSpotter CT fallback & port tuples
 internal/osint/corporate.go       ASN upstream/prefix footprint, PeeringDB, GLEIF LEI & UK Companies House pivot
+internal/ui/                      Minimal zero-dependency embedded local monitoring dashboard (`//go:embed`)
 internal/telemetry/logger.go      Privacy-preserving JSONL writer (HMAC hash + /24 /48 prefix + leaked prefixes)
 internal/server/server.go         Hardened net/http sensor with explicit proxy trust & caps
 ```

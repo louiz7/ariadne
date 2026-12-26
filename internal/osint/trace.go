@@ -23,10 +23,11 @@ const (
 
 // TraceOptions configures a passive infrastructure attribution lookup.
 type TraceOptions struct {
-	SkipCT       bool   // skip crt.sh Certificate Transparency lookup
-	ForceDeep    bool   // override residential ethics-gate only for authorized lab targets
-	MaxCTDomains int    // cap distinct CT subdomains returned (default 20)
-	CampaignSig  string // optional behavioral request/path hash from log analysis for cross-ASN clustering
+	SkipCT       bool     // skip crt.sh / CertSpotter Certificate Transparency lookup
+	ForceDeep    bool     // override residential ethics-gate only for authorized lab targets
+	MaxCTDomains int      // cap distinct CT subdomains returned (default 20)
+	CampaignSig  string   // optional behavioral request/path hash from log analysis for cross-ASN clustering
+	BurstBuckets []string // optional UTC minute buckets (e.g. "2026-12-21T13:48") for temporal cross-ASN sync clustering
 }
 
 // RDAPSummary contains registry ownership fields extracted from RDAP.
@@ -67,10 +68,12 @@ type TraceReport struct {
 	RDAP              *RDAPSummary           `json:"rdap,omitempty"`
 	Anomalies         []string               `json:"anomalies,omitempty"` // geo_drift | multi_country_arbitrage | freemail_abuse_contact | abuse_proxy_service | leased_subnet_candidate | proxy_ports_or_tags_exposed | tiny_isolated_asn | peeringdb_absent | fresh_rdap_prefix | stale_dns_ip_reuse | compromised_host_candidate
 	CampaignSig       string                 `json:"campaign_sig,omitempty"`
+	BurstBuckets      []string               `json:"burst_buckets,omitempty"`
 	DeepPivotSkipped  string                 `json:"deep_pivot_skipped,omitempty"`
 	ReverseDNS        []string               `json:"reverse_dns,omitempty"`
 	InternetDB        *InternetDBSummary     `json:"internetdb,omitempty"`
 	HostnameChecks    []HostnameVerification `json:"hostname_checks,omitempty"`
+	DomainIntel       []DomainIntel          `json:"domain_intel,omitempty"`
 	ASNFootprint      *ASNFootprint          `json:"asn_footprint,omitempty"`
 	PeeringDB         *PeeringDBInfo         `json:"peeringdb,omitempty"`
 	CorporateEntities []CorporateEntity      `json:"corporate_entities,omitempty"`
@@ -88,20 +91,25 @@ type Tracer struct {
 	bgp                *BGPResolver
 	rdnsLookup         func(ctx context.Context, ip string) ([]string, error)
 	forwardDNSLookup   func(ctx context.Context, host string) ([]netip.Addr, error)
+	mxLookup           func(ctx context.Context, domain string) ([]string, error)
+	nsLookup           func(ctx context.Context, domain string) ([]string, error)
+	txtLookup          func(ctx context.Context, domain string) ([]string, error)
 	rdapBase           string
 	ripeBase           string
 	internetDBURL      string
 	crtshBase          string
+	certSpotterBase    string
 	peeringDBBase      string
 	gleifBase          string
 	companiesHouseBase string
 
-	cacheMu        sync.Mutex
-	footprintCache map[string]*ASNFootprint
-	peeringCache   map[string]*PeeringDBInfo
-	gleifCache     map[string][]CorporateEntity
-	crtshCache     map[string][]string
-	dnsCache       map[string][]string
+	cacheMu          sync.Mutex
+	footprintCache   map[string]*ASNFootprint
+	peeringCache     map[string]*PeeringDBInfo
+	gleifCache       map[string][]CorporateEntity
+	crtshCache       map[string][]string
+	dnsCache         map[string][]string
+	domainIntelCache map[string]*DomainIntel
 
 	crtshMu   sync.Mutex
 	crtshLast time.Time
@@ -118,10 +126,34 @@ func NewTracer() *Tracer {
 		forwardDNSLookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		},
+		mxLookup: func(ctx context.Context, domain string) ([]string, error) {
+			mxs, err := net.DefaultResolver.LookupMX(ctx, domain)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]string, 0, len(mxs))
+			for _, m := range mxs {
+				out = append(out, m.Host)
+			}
+			return out, nil
+		},
+		nsLookup: func(ctx context.Context, domain string) ([]string, error) {
+			nss, err := net.DefaultResolver.LookupNS(ctx, domain)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]string, 0, len(nss))
+			for _, n := range nss {
+				out = append(out, n.Host)
+			}
+			return out, nil
+		},
+		txtLookup:          net.DefaultResolver.LookupTXT,
 		rdapBase:           "https://rdap.org/ip/",
 		ripeBase:           "https://stat.ripe.net/data/",
 		internetDBURL:      "https://internetdb.shodan.io/",
 		crtshBase:          "https://crt.sh/",
+		certSpotterBase:    "https://api.certspotter.com/v1/",
 		peeringDBBase:      "https://www.peeringdb.com/api/",
 		gleifBase:          "https://api.gleif.org/api/v1/",
 		companiesHouseBase: "https://api.company-information.service.gov.uk/",
@@ -130,6 +162,7 @@ func NewTracer() *Tracer {
 		gleifCache:         make(map[string][]CorporateEntity),
 		crtshCache:         make(map[string][]string),
 		dnsCache:           make(map[string][]string),
+		domainIntelCache:   make(map[string]*DomainIntel),
 	}
 }
 
@@ -149,10 +182,11 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 	}
 
 	rep := TraceReport{
-		TargetIP:    ip.String(),
-		Role:        "datacenter_host",
-		Confidence:  "low",
-		CampaignSig: strings.TrimSpace(opts.CampaignSig),
+		TargetIP:     ip.String(),
+		Role:         "datacenter_host",
+		Confidence:   "low",
+		CampaignSig:  strings.TrimSpace(opts.CampaignSig),
+		BurstBuckets: append([]string(nil), opts.BurstBuckets...),
 	}
 
 	// Stage 1A: Passive BGP via Team Cymru DNS
@@ -325,6 +359,7 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 
 	if !opts.SkipCT && len(ctDomains) > 0 {
 		seenCT := make(map[string]struct{})
+		usedCrtSh, usedCertSpotter := false, false
 		for i, dom := range ctDomains {
 			if i >= 2 { // bound upstream CT queries to top 2 verified operator domains
 				break
@@ -332,14 +367,28 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 			subs, err := t.fetchCrtSh(ctx, dom, opts.MaxCTDomains)
 			if err != nil {
 				rep.Warnings = append(rep.Warnings, "crt.sh("+dom+"): "+err.Error())
-				continue
-			}
-			if i == 0 {
-				rep.SourcesQueried = append(rep.SourcesQueried, "crt.sh")
+				// Resilient passive CT fallback via SSLMate CertSpotter
+				if csSubs, csErr := t.fetchCertSpotter(ctx, dom, opts.MaxCTDomains); csErr == nil && len(csSubs) > 0 {
+					usedCertSpotter = true
+					subs = csSubs
+				} else {
+					if csErr != nil {
+						rep.Warnings = append(rep.Warnings, "certspotter("+dom+"): "+csErr.Error())
+					}
+					continue
+				}
+			} else {
+				usedCrtSh = true
 			}
 			for _, s := range subs {
 				seenCT[s] = struct{}{}
 			}
+		}
+		if usedCrtSh {
+			rep.SourcesQueried = append(rep.SourcesQueried, "crt.sh")
+		}
+		if usedCertSpotter {
+			rep.SourcesQueried = append(rep.SourcesQueried, "certspotter-ct")
 		}
 		for s := range seenCT {
 			rep.CTSubdomains = append(rep.CTSubdomains, s)
@@ -348,6 +397,33 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 		if len(rep.CTSubdomains) > opts.MaxCTDomains {
 			rep.CTSubdomains = rep.CTSubdomains[:opts.MaxCTDomains]
 		}
+	}
+
+	// Stage 2C-3: Recursive passive DNS intel (MX, NS, SPF, DMARC rua=, verification TXT)
+	// on live-verified domains + custom non-hyperscaler abuse domains.
+	intelSeen := make(map[string]struct{})
+	for i, dom := range rep.VerifiedDomains {
+		if i >= 2 {
+			break
+		}
+		if di := t.fetchDomainIntel(ctx, dom, "verified_host"); di != nil {
+			intelSeen[dom] = struct{}{}
+			rep.DomainIntel = append(rep.DomainIntel, *di)
+		}
+	}
+	for _, em := range allAbuseEmails {
+		if dom := extractCustomAbuseDomain(em); dom != "" {
+			if _, ok := intelSeen[dom]; !ok {
+				if di := t.fetchDomainIntel(ctx, dom, "abuse_domain"); di != nil {
+					intelSeen[dom] = struct{}{}
+					rep.DomainIntel = append(rep.DomainIntel, *di)
+				}
+			}
+			break
+		}
+	}
+	if len(rep.DomainIntel) > 0 {
+		rep.SourcesQueried = append(rep.SourcesQueried, "passive-domain-dns")
 	}
 
 	// Stage 2D: ASN Footprint (announced prefixes + upstream transit providers), PeeringDB & Corporate Registries
@@ -381,6 +457,15 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 		rdapOrg = rep.RDAP.OrgName
 		rdapCountry = rep.RDAP.Country
 	}
+	seenCorp := make(map[string]struct{})
+	addCorp := func(ce CorporateEntity) {
+		key := ce.Source + "|" + ce.PublicRecordURL + "|" + ce.LegalName
+		if _, ok := seenCorp[key]; ok {
+			return
+		}
+		seenCorp[key] = struct{}{}
+		rep.CorporateEntities = append(rep.CorporateEntities, ce)
+	}
 	for i, cand := range extractCorporateCandidates(rep.BGP.OrgName, rdapOrg) {
 		if i >= 2 {
 			break
@@ -389,12 +474,14 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 			if i == 0 {
 				rep.SourcesQueried = append(rep.SourcesQueried, "gleif-lei")
 			}
-			rep.CorporateEntities = append(rep.CorporateEntities, gleifHits...)
+			for _, g := range gleifHits {
+				addCorp(g)
+			}
 		}
 		if looksLikeUKCompany(cand, rep.BGP.OrgName, rdapCountry) {
 			if chEnt, err := t.fetchUKCompaniesHouse(ctx, cand); err == nil && chEnt != nil {
 				rep.SourcesQueried = append(rep.SourcesQueried, "uk-companies-house")
-				rep.CorporateEntities = append(rep.CorporateEntities, *chEnt)
+				addCorp(*chEnt)
 			} else {
 				rep.RegistryHints = append(rep.RegistryHints,
 					"UK Companies House: https://find-and-update.company-information.service.gov.uk/search?q="+url.QueryEscape(cand))
@@ -890,9 +977,9 @@ var majorTransitASNs = map[string]bool{
 	"AS6461": true, "AS9002": true,
 }
 
-// InfraCluster links multiple traced IPs across distinct ASNs via shared RDAP/abuse/domain/upstream/campaign anchors.
+// InfraCluster links multiple traced IPs across distinct ASNs via shared RDAP/abuse/domain/upstream/campaign/port/temporal anchors.
 type InfraCluster struct {
-	AnchorType string   `json:"anchor_type"` // abuse_email | rdap_netname_prefix | operator_domain | shared_upstream | behavioral_campaign | asn
+	AnchorType string   `json:"anchor_type"` // abuse_email | rdap_netname_prefix | operator_domain | shared_upstream | behavioral_campaign | port_tuple | temporal_burst | dmarc_email | custom_ns | asn
 	Anchor     string   `json:"anchor"`
 	IPs        []string `json:"ips"`
 	ASNs       []string `json:"asns,omitempty"`
@@ -956,6 +1043,24 @@ func ClusterTraces(reports []TraceReport) []InfraCluster {
 		if r.CampaignSig != "" {
 			add("behavioral_campaign", r.CampaignSig, r.TargetIP, r.BGP.ASN)
 		}
+		for _, tb := range r.BurstBuckets {
+			add("temporal_burst", tb, r.TargetIP, r.BGP.ASN)
+		}
+		if r.InternetDB != nil {
+			if pt := normalizeRarePortTuple(r.InternetDB.Ports); pt != "" {
+				add("port_tuple", pt, r.TargetIP, r.BGP.ASN)
+			}
+		}
+		for _, di := range r.DomainIntel {
+			for _, em := range di.DMARCEmails {
+				add("dmarc_email", em, r.TargetIP, r.BGP.ASN)
+			}
+			for _, ns := range di.Nameservers {
+				if !isGenericNameserver(ns) {
+					add("custom_ns", ns, r.TargetIP, r.BGP.ASN)
+				}
+			}
+		}
 		if r.ASNFootprint != nil {
 			for _, u := range r.ASNFootprint.Upstreams {
 				if u.ASN == "" || majorTransitASNs[strings.ToUpper(u.ASN)] {
@@ -977,6 +1082,10 @@ func ClusterTraces(reports []TraceReport) []InfraCluster {
 		}
 		// Shared upstream clusters are only meaningful when linking >=2 distinct customer ASNs.
 		if b.anchorType == "shared_upstream" && len(b.asns) < 2 {
+			continue
+		}
+		// Temporal bursts require >=3 distinct ASNs in the exact same minute to avoid coincidental overlap.
+		if b.anchorType == "temporal_burst" && len(b.asns) < 3 {
 			continue
 		}
 		ips := make([]string, 0, len(b.ips))
