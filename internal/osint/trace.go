@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -81,6 +82,11 @@ type Tracer struct {
 	peeringDBBase      string
 	gleifBase          string
 	companiesHouseBase string
+
+	cacheMu        sync.Mutex
+	footprintCache map[string]*ASNFootprint
+	peeringCache   map[string]*PeeringDBInfo
+	gleifCache     map[string][]CorporateEntity
 }
 
 // NewTracer creates a passive Tracer wired to public, API-key-free OSINT endpoints.
@@ -98,6 +104,9 @@ func NewTracer() *Tracer {
 		peeringDBBase:      "https://www.peeringdb.com/api/",
 		gleifBase:          "https://api.gleif.org/api/v1/",
 		companiesHouseBase: "https://api.company-information.service.gov.uk/",
+		footprintCache:     make(map[string]*ASNFootprint),
+		peeringCache:       make(map[string]*PeeringDBInfo),
+		gleifCache:         make(map[string][]CorporateEntity),
 	}
 }
 

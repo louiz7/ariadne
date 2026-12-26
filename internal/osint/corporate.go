@@ -55,6 +55,12 @@ func (t *Tracer) fetchASNFootprint(ctx context.Context, asn string) (*ASNFootpri
 	if !isAllDigits(num) {
 		return nil, fmt.Errorf("invalid ASN %q", asn)
 	}
+	t.cacheMu.Lock()
+	if cached, ok := t.footprintCache[num]; ok {
+		t.cacheMu.Unlock()
+		return cached, nil
+	}
+	t.cacheMu.Unlock()
 
 	fp := &ASNFootprint{}
 
@@ -122,6 +128,9 @@ func (t *Tracer) fetchASNFootprint(ctx context.Context, asn string) (*ASNFootpri
 	if fp.AnnouncedPrefixCount == 0 && len(fp.Upstreams) == 0 {
 		return nil, fmt.Errorf("no ASN footprint data for AS%s", num)
 	}
+	t.cacheMu.Lock()
+	t.footprintCache[num] = fp
+	t.cacheMu.Unlock()
 	return fp, nil
 }
 
@@ -130,6 +139,13 @@ func (t *Tracer) fetchPeeringDB(ctx context.Context, asn string) (*PeeringDBInfo
 	if !isAllDigits(num) {
 		return nil, fmt.Errorf("invalid ASN %q", asn)
 	}
+	t.cacheMu.Lock()
+	if cached, ok := t.peeringCache[num]; ok {
+		t.cacheMu.Unlock()
+		return cached, nil
+	}
+	t.cacheMu.Unlock()
+
 	var body struct {
 		Data []struct {
 			Name          string `json:"name"`
@@ -142,15 +158,22 @@ func (t *Tracer) fetchPeeringDB(ctx context.Context, asn string) (*PeeringDBInfo
 		return nil, err
 	}
 	if len(body.Data) == 0 {
+		t.cacheMu.Lock()
+		t.peeringCache[num] = nil
+		t.cacheMu.Unlock()
 		return nil, nil
 	}
 	d := body.Data[0]
-	return &PeeringDBInfo{
+	info := &PeeringDBInfo{
 		Name:          strings.TrimSpace(d.Name),
 		Website:       strings.TrimSpace(d.Website),
 		InfoType:      strings.TrimSpace(d.InfoType),
 		PolicyGeneral: strings.TrimSpace(d.PolicyGeneral),
-	}, nil
+	}
+	t.cacheMu.Lock()
+	t.peeringCache[num] = info
+	t.cacheMu.Unlock()
+	return info, nil
 }
 
 func (t *Tracer) fetchGLEIF(ctx context.Context, companyName string) ([]CorporateEntity, error) {
@@ -158,6 +181,13 @@ func (t *Tracer) fetchGLEIF(ctx context.Context, companyName string) ([]Corporat
 	if len(q) < 3 {
 		return nil, nil
 	}
+	cacheKey := strings.ToLower(q)
+	t.cacheMu.Lock()
+	if cached, ok := t.gleifCache[cacheKey]; ok {
+		t.cacheMu.Unlock()
+		return cached, nil
+	}
+	t.cacheMu.Unlock()
 	var body struct {
 		Data []struct {
 			ID         string `json:"id"`
@@ -198,6 +228,9 @@ func (t *Tracer) fetchGLEIF(ctx context.Context, companyName string) ([]Corporat
 			PublicRecordURL: "https://search.gleif.org/#/record/" + url.PathEscape(item.ID),
 		})
 	}
+	t.cacheMu.Lock()
+	t.gleifCache[cacheKey] = out
+	t.cacheMu.Unlock()
 	return out, nil
 }
 

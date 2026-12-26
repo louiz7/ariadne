@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/louiz7/ariadne/internal/labyrinth"
 	"github.com/louiz7/ariadne/internal/osint"
@@ -240,13 +241,26 @@ func runTrace(args []string) error {
 		ForceDeep: *forceDeep,
 	}
 
-	var reports []osint.TraceReport
-	for _, ip := range ipList {
-		rep, err := tr.Trace(context.Background(), ip, opts)
+	reports := make([]osint.TraceReport, len(ipList))
+	errs := make([]error, len(ipList))
+	sem := make(chan struct{}, 5) // polite concurrency cap across public passive registries
+	var wg sync.WaitGroup
+	for i, ip := range ipList {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, addr string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			rep, err := tr.Trace(context.Background(), addr, opts)
+			reports[idx] = rep
+			errs[idx] = err
+		}(i, ip)
+	}
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return err
 		}
-		reports = append(reports, rep)
 	}
 	clusters := osint.ClusterTraces(reports)
 
