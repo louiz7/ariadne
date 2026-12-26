@@ -47,27 +47,37 @@ type InternetDBSummary struct {
 	VulnCount int      `json:"vuln_count,omitempty"`
 }
 
+// HostnameVerification records passive forward-DNS (A/AAAA) verification of an observed
+// hostname from rDNS or Shodan InternetDB to distinguish live bindings from stale cloud IP reuse.
+type HostnameVerification struct {
+	Hostname    string   `json:"hostname"`
+	ResolvedIPs []string `json:"resolved_ips,omitempty"`
+	LiveMatch   bool     `json:"live_match"`
+}
+
 // TraceReport is the multi-stage passive attribution output for a single target IP.
 type TraceReport struct {
-	TargetIP         string             `json:"target_ip"`
-	Role             string             `json:"role"` // residential_exit | proxy_gateway_candidate | operator_infra_candidate | datacenter_host
-	Confidence       string             `json:"confidence"`
-	BGP              ASNInfo            `json:"bgp"`
-	RIPEPrefix       string             `json:"ripe_prefix,omitempty"`
-	RIPEAbuseEmail   string             `json:"ripe_abuse_email,omitempty"`
-	RDAP             *RDAPSummary       `json:"rdap,omitempty"`
-	Anomalies        []string           `json:"anomalies,omitempty"` // geo_drift | multi_country_arbitrage | freemail_abuse_contact | leased_subnet_candidate | proxy_ports_or_tags_exposed
-	DeepPivotSkipped string             `json:"deep_pivot_skipped,omitempty"`
-	ReverseDNS       []string           `json:"reverse_dns,omitempty"`
-	InternetDB        *InternetDBSummary `json:"internetdb,omitempty"`
-	ASNFootprint      *ASNFootprint      `json:"asn_footprint,omitempty"`
-	PeeringDB         *PeeringDBInfo     `json:"peeringdb,omitempty"`
-	CorporateEntities []CorporateEntity  `json:"corporate_entities,omitempty"`
-	RegistryHints     []string           `json:"registry_hints,omitempty"`
-	OperatorDomains   []string           `json:"operator_domains,omitempty"`
-	CTSubdomains      []string           `json:"ct_subdomains,omitempty"`
-	SourcesQueried    []string           `json:"sources_queried"`
-	Warnings          []string           `json:"warnings,omitempty"`
+	TargetIP          string                 `json:"target_ip"`
+	Role              string                 `json:"role"` // residential_exit | proxy_gateway_candidate | operator_infra_candidate | datacenter_host
+	Confidence        string                 `json:"confidence"`
+	BGP               ASNInfo                `json:"bgp"`
+	RIPEPrefix        string                 `json:"ripe_prefix,omitempty"`
+	RIPEAbuseEmail    string                 `json:"ripe_abuse_email,omitempty"`
+	RDAP              *RDAPSummary           `json:"rdap,omitempty"`
+	Anomalies         []string               `json:"anomalies,omitempty"` // geo_drift | multi_country_arbitrage | freemail_abuse_contact | leased_subnet_candidate | proxy_ports_or_tags_exposed | tiny_isolated_asn | stale_dns_ip_reuse
+	DeepPivotSkipped  string                 `json:"deep_pivot_skipped,omitempty"`
+	ReverseDNS        []string               `json:"reverse_dns,omitempty"`
+	InternetDB        *InternetDBSummary     `json:"internetdb,omitempty"`
+	HostnameChecks    []HostnameVerification `json:"hostname_checks,omitempty"`
+	ASNFootprint      *ASNFootprint          `json:"asn_footprint,omitempty"`
+	PeeringDB         *PeeringDBInfo         `json:"peeringdb,omitempty"`
+	CorporateEntities []CorporateEntity      `json:"corporate_entities,omitempty"`
+	RegistryHints     []string               `json:"registry_hints,omitempty"`
+	OperatorDomains   []string               `json:"operator_domains,omitempty"`
+	VerifiedDomains   []string               `json:"verified_domains,omitempty"`
+	CTSubdomains      []string               `json:"ct_subdomains,omitempty"`
+	SourcesQueried    []string               `json:"sources_queried"`
+	Warnings          []string               `json:"warnings,omitempty"`
 }
 
 // Tracer performs strictly passive multi-source OSINT attribution for an IP address.
@@ -75,6 +85,7 @@ type Tracer struct {
 	httpClient         *http.Client
 	bgp                *BGPResolver
 	rdnsLookup         func(ctx context.Context, ip string) ([]string, error)
+	forwardDNSLookup   func(ctx context.Context, host string) ([]netip.Addr, error)
 	rdapBase           string
 	ripeBase           string
 	internetDBURL      string
@@ -88,6 +99,7 @@ type Tracer struct {
 	peeringCache   map[string]*PeeringDBInfo
 	gleifCache     map[string][]CorporateEntity
 	crtshCache     map[string][]string
+	dnsCache       map[string][]string
 }
 
 // NewTracer creates a passive Tracer wired to public, API-key-free OSINT endpoints.
@@ -96,8 +108,11 @@ func NewTracer() *Tracer {
 		httpClient: &http.Client{
 			Timeout: traceHTTPTimeout,
 		},
-		bgp:                NewBGPResolver(),
-		rdnsLookup:         net.DefaultResolver.LookupAddr,
+		bgp:        NewBGPResolver(),
+		rdnsLookup: net.DefaultResolver.LookupAddr,
+		forwardDNSLookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		},
 		rdapBase:           "https://rdap.org/ip/",
 		ripeBase:           "https://stat.ripe.net/data/",
 		internetDBURL:      "https://internetdb.shodan.io/",
@@ -109,6 +124,7 @@ func NewTracer() *Tracer {
 		peeringCache:       make(map[string]*PeeringDBInfo),
 		gleifCache:         make(map[string][]CorporateEntity),
 		crtshCache:         make(map[string][]string),
+		dnsCache:           make(map[string][]string),
 	}
 }
 
@@ -247,18 +263,49 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 		rep.Warnings = append(rep.Warnings, "shodan-internetdb: "+err.Error())
 	}
 
-	// Stage 2C: Extract non-generic operator domains and pivot via Certificate Transparency (crt.sh)
+	// Stage 2C: Extract non-generic hostnames, verify live forward DNS (IP-reuse guard),
+	// and pivot verified operator domains via Certificate Transparency (crt.sh).
 	var allHostnames []string
 	allHostnames = append(allHostnames, rep.ReverseDNS...)
 	if rep.InternetDB != nil {
 		allHostnames = append(allHostnames, rep.InternetDB.Hostnames...)
 	}
-	rep.OperatorDomains = extractOperatorDomains(allHostnames)
+	nonGenericHosts := extractNonGenericHostnames(allHostnames, 6)
+	rep.OperatorDomains = extractOperatorDomains(nonGenericHosts)
 
-	if !opts.SkipCT && len(rep.OperatorDomains) > 0 {
+	ctDomains := rep.OperatorDomains
+	if t.forwardDNSLookup != nil && len(nonGenericHosts) > 0 {
+		rep.SourcesQueried = append(rep.SourcesQueried, "passive-forward-dns")
+		var liveHosts []string
+		for _, host := range nonGenericHosts {
+			resolved := t.lookupForwardDNS(ctx, host)
+			matched := false
+			for _, rip := range resolved {
+				if rip == ip.String() {
+					matched = true
+					break
+				}
+			}
+			rep.HostnameChecks = append(rep.HostnameChecks, HostnameVerification{
+				Hostname:    host,
+				ResolvedIPs: resolved,
+				LiveMatch:   matched,
+			})
+			if matched {
+				liveHosts = append(liveHosts, host)
+			}
+		}
+		rep.VerifiedDomains = extractOperatorDomains(liveHosts)
+		if len(rep.VerifiedDomains) == 0 {
+			rep.Anomalies = append(rep.Anomalies, "stale_dns_ip_reuse")
+		}
+		ctDomains = rep.VerifiedDomains
+	}
+
+	if !opts.SkipCT && len(ctDomains) > 0 {
 		seenCT := make(map[string]struct{})
-		for i, dom := range rep.OperatorDomains {
-			if i >= 2 { // bound upstream CT queries to top 2 operator domains
+		for i, dom := range ctDomains {
+			if i >= 2 { // bound upstream CT queries to top 2 verified operator domains
 				break
 			}
 			subs, err := t.fetchCrtSh(ctx, dom, opts.MaxCTDomains)
@@ -330,12 +377,13 @@ func (t *Tracer) Trace(ctx context.Context, rawIP string, opts TraceOptions) (Tr
 		}
 	}
 
-	// Final attribution classification
+	// Final attribution classification (require live DNS verification when hostnames were checked)
+	hasActiveOperatorDomain := len(rep.VerifiedDomains) > 0 || (len(rep.HostnameChecks) == 0 && len(rep.OperatorDomains) > 0)
 	switch {
 	case rep.InternetDB != nil && hasProxySignals(rep.InternetDB):
 		rep.Role = "proxy_gateway_candidate"
 		rep.Confidence = "high"
-	case len(rep.OperatorDomains) > 0 || len(rep.CTSubdomains) > 0:
+	case hasActiveOperatorDomain || len(rep.CTSubdomains) > 0:
 		rep.Role = "operator_infra_candidate"
 		rep.Confidence = "medium"
 	default:
@@ -573,6 +621,71 @@ var genericProviderZones = []string{
 	"scalaxy.net", "akamai.net", "akamaitechnologies.com",
 }
 
+func (t *Tracer) lookupForwardDNS(ctx context.Context, host string) []string {
+	if t.forwardDNSLookup == nil || !isSafeDomain(host) {
+		return nil
+	}
+	t.cacheMu.Lock()
+	if cached, ok := t.dnsCache[host]; ok {
+		t.cacheMu.Unlock()
+		return append([]string(nil), cached...)
+	}
+	t.cacheMu.Unlock()
+
+	dctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	addrs, err := t.forwardDNSLookup(dctx, host)
+	cancel()
+
+	seen := make(map[string]struct{})
+	var out []string
+	if err == nil {
+		for _, a := range addrs {
+			s := a.Unmap().String()
+			if _, ok := seen[s]; !ok {
+				seen[s] = struct{}{}
+				out = append(out, s)
+			}
+		}
+		sort.Strings(out)
+	}
+
+	t.cacheMu.Lock()
+	t.dnsCache[host] = out
+	t.cacheMu.Unlock()
+	return append([]string(nil), out...)
+}
+
+func extractNonGenericHostnames(hostnames []string, limit int) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, h := range hostnames {
+		h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+		if !isSafeDomain(h) {
+			continue
+		}
+		isGeneric := false
+		for _, g := range genericProviderZones {
+			if h == g || strings.HasSuffix(h, "."+g) {
+				isGeneric = true
+				break
+			}
+		}
+		if isGeneric {
+			continue
+		}
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		seen[h] = struct{}{}
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
 func extractOperatorDomains(hostnames []string) []string {
 	seen := make(map[string]struct{})
 	for _, h := range hostnames {
@@ -713,7 +826,11 @@ func ClusterTraces(reports []TraceReport) []InfraCluster {
 				add("rdap_netname_prefix", pref, r.TargetIP, r.BGP.ASN)
 			}
 		}
-		for _, dom := range r.OperatorDomains {
+		doms := r.OperatorDomains
+		if len(r.HostnameChecks) > 0 {
+			doms = r.VerifiedDomains
+		}
+		for _, dom := range doms {
 			add("operator_domain", dom, r.TargetIP, r.BGP.ASN)
 		}
 	}

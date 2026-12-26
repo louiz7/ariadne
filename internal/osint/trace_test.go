@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -86,6 +87,12 @@ func TestTracerPivotsDatacenterIPThroughInternetDBAndCrtSh(t *testing.T) {
 	tr.rdnsLookup = func(ctx context.Context, ip string) ([]string, error) {
 		return []string{"gw-01.scraper-ops.example."}, nil
 	}
+	tr.forwardDNSLookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		if host == "gw-01.scraper-ops.example" {
+			return []netip.Addr{netip.MustParseAddr("198.51.100.10")}, nil
+		}
+		return nil, nil
+	}
 	tr.bgp.cache["198.51.100.10"] = ASNInfo{ASN: "AS64512", Country: "DE", OrgName: "Example Hosting B.V.", NetworkClass: "datacenter"}
 
 	rep, err := tr.Trace(context.Background(), "198.51.100.10", TraceOptions{})
@@ -105,9 +112,15 @@ func TestTracerPivotsDatacenterIPThroughInternetDBAndCrtSh(t *testing.T) {
 	if !foundGeoDrift {
 		t.Fatalf("expected geo_drift anomaly, got %v", rep.Anomalies)
 	}
-	// Generic leaseweb.net must be filtered out; scraper-ops.example kept and pivoted on crt.sh
+	// Generic leaseweb.net must be filtered out; scraper-ops.example verified live and pivoted on crt.sh
 	if len(rep.OperatorDomains) != 1 || rep.OperatorDomains[0] != "scraper-ops.example" {
 		t.Fatalf("unexpected operator domains: %v", rep.OperatorDomains)
+	}
+	if len(rep.VerifiedDomains) != 1 || rep.VerifiedDomains[0] != "scraper-ops.example" {
+		t.Fatalf("unexpected verified domains: %v", rep.VerifiedDomains)
+	}
+	if len(rep.HostnameChecks) != 1 || !rep.HostnameChecks[0].LiveMatch {
+		t.Fatalf("expected live forward DNS match, got %+v", rep.HostnameChecks)
 	}
 	if len(rep.CTSubdomains) != 3 {
 		t.Fatalf("expected 3 CT subdomains, got %v", rep.CTSubdomains)
@@ -173,5 +186,83 @@ func TestTracerFlagsFreemailAbuseMultiCountryAndCrossASNClusters(t *testing.T) {
 	}
 	if !foundCross {
 		t.Fatalf("expected cross-ASN rdap_netname_prefix cluster, got %+v", clusters)
+	}
+}
+
+func TestTracerDetectsStaleDNSIPReuse(t *testing.T) {
+	crtHit := false
+	rdapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"handle":"NET-GCP","name":"GOOGL-2","country":"US"}`))
+	}))
+	defer rdapSrv.Close()
+
+	ripeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"prefix":"198.51.100.0/24","asns":["64514"]}}`))
+	}))
+	defer ripeSrv.Close()
+
+	idbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ports":[443],"hostnames":["old-app.former-tenant.example","10.100.51.198.bc.googleusercontent.com"],"tags":["cloud"]}`))
+	}))
+	defer idbSrv.Close()
+
+	crtSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		crtHit = true
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer crtSrv.Close()
+
+	tr := NewTracer()
+	tr.rdapBase = rdapSrv.URL + "/"
+	tr.ripeBase = ripeSrv.URL + "/"
+	tr.internetDBURL = idbSrv.URL + "/"
+	tr.crtshBase = crtSrv.URL + "/"
+	tr.rdnsLookup = nil
+	tr.forwardDNSLookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		// Former tenant moved to a different IP -> cloud IP reuse
+		return []netip.Addr{netip.MustParseAddr("203.0.113.99")}, nil
+	}
+	tr.bgp.cache["198.51.100.10"] = ASNInfo{ASN: "AS64514", Country: "US", OrgName: "Example Cloud LLC, US", NetworkClass: "datacenter"}
+
+	rep, err := tr.Trace(context.Background(), "198.51.100.10", TraceOptions{})
+	if err != nil {
+		t.Fatalf("trace stale dns: %v", err)
+	}
+	if len(rep.VerifiedDomains) != 0 {
+		t.Fatalf("expected no verified domains on IP reuse, got %v", rep.VerifiedDomains)
+	}
+	if len(rep.HostnameChecks) != 1 || rep.HostnameChecks[0].LiveMatch {
+		t.Fatalf("expected stale hostname check, got %+v", rep.HostnameChecks)
+	}
+	if crtHit {
+		t.Fatal("crt.sh should not pivot on stale IP-reuse domains")
+	}
+	if rep.Role != "datacenter_host" {
+		t.Fatalf("expected role datacenter_host on stale DNS, got %q", rep.Role)
+	}
+	foundStale := false
+	for _, a := range rep.Anomalies {
+		if a == "stale_dns_ip_reuse" {
+			foundStale = true
+		}
+	}
+	if !foundStale {
+		t.Fatalf("expected stale_dns_ip_reuse anomaly, got %v", rep.Anomalies)
+	}
+
+	// Ensure ClusterTraces does not falsely cluster on stale unverified domains
+	clusters := ClusterTraces([]TraceReport{
+		rep,
+		{
+			TargetIP:        "198.51.100.11",
+			BGP:             ASNInfo{ASN: "AS64515"},
+			OperatorDomains: []string{"former-tenant.example"},
+			HostnameChecks:  []HostnameVerification{{Hostname: "old-app.former-tenant.example", LiveMatch: false}},
+		},
+	})
+	for _, c := range clusters {
+		if c.AnchorType == "operator_domain" {
+			t.Fatalf("stale unverified domain must not form an operator_domain cluster: %+v", c)
+		}
 	}
 }

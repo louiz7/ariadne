@@ -374,6 +374,19 @@ func runTrace(args []string) error {
 				fmt.Printf("  - %s\n", h)
 			}
 		}
+		if len(rep.HostnameChecks) > 0 {
+			fmt.Printf("DNS Verification:\n")
+			for _, hc := range rep.HostnameChecks {
+				status := "STALE/IP-REUSE"
+				if hc.LiveMatch {
+					status = "LIVE"
+				}
+				fmt.Printf("  - [%s] %s -> %v\n", status, hc.Hostname, hc.ResolvedIPs)
+			}
+		}
+		if len(rep.VerifiedDomains) > 0 {
+			fmt.Printf("Verified Domains: %s\n", strings.Join(rep.VerifiedDomains, ", "))
+		}
 		if len(rep.OperatorDomains) > 0 {
 			fmt.Printf("Operator Domains: %s\n", strings.Join(rep.OperatorDomains, ", "))
 		}
