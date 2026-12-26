@@ -77,6 +77,10 @@ func runServe(args []string) error {
 	dailyCapGB := fs.Int64("ballast-daily-cap-gb", 50, "Global ballast cap in GiB per 24h")
 	burstPerMin := fs.Int("burst-per-ip", 60, "Per-IP request cap per minute before 0-byte 429")
 	enableFCrDNS := fs.Bool("fcrdns", false, "Enable Forward-Confirmed Reverse DNS for verified-bot checks")
+	enableTarpit := fs.Bool("tarpit", false, "Enable concurrency-capped micro-tarpit (150-650ms, max 10 concurrent)")
+	enableDecoyAPI := fs.Bool("decoy-api", false, "Enable SHA-256 Proof-of-Work decoy API sink under <base-path>/api/*")
+	powDifficulty := fs.Int("pow-difficulty", 4, "SHA-256 leading hex zeros for decoy PoW challenge (1..5)")
+	canaryToken := fs.String("canary-token", "", "Optional >=16-char canary Bearer token (or ARIADNE_CANARY_TOKEN env)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -104,6 +108,11 @@ func runServe(args []string) error {
 	}
 	defer logger.Close()
 
+	canary := strings.TrimSpace(*canaryToken)
+	if canary == "" {
+		canary = strings.TrimSpace(os.Getenv("ARIADNE_CANARY_TOKEN"))
+	}
+
 	s := server.New(server.Config{
 		ListenAddr:       *addr,
 		TLSCertFile:      *certFile,
@@ -112,6 +121,10 @@ func runServe(args []string) error {
 		TrustedProxies:   prefixes,
 		BurstPerIPPerMin: *burstPerMin,
 		EnableFCrDNS:     *enableFCrDNS,
+		EnableTarpit:     *enableTarpit,
+		EnableDecoyAPI:   *enableDecoyAPI,
+		PoWDifficulty:    *powDifficulty,
+		CanaryToken:      canary,
 		Labyrinth: labyrinth.Config{
 			BasePath:       *basePath,
 			BranchFactor:   *branchFactor,
@@ -140,7 +153,7 @@ func runAnalyze(args []string) error {
 	}
 
 	r := os.Stdin
-	if *inPath != "" {
+	if *inPath != "" && *inPath != "-" {
 		f, err := os.Open(*inPath)
 		if err != nil {
 			return err

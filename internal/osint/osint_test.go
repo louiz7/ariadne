@@ -105,3 +105,21 @@ func TestClassifyNetworkOrg(t *testing.T) {
 		t.Fatalf("expected mobile, got %q", got)
 	}
 }
+
+func TestAnalyzeJSONLIngestsCamelCaseStructuredTrapLogs(t *testing.T) {
+	raw := strings.Join([]string{
+		`not json noise line`,
+		`2026-12-26T18:00:00Z {"event":"security_trap_triggered","trapId":"decoy_crawler_labyrinth","ipHash":"aaaa1111bbbb2222","ipPrefix":"198.51.100.0/24","userAgent":"Mozilla/5.0 (Windows NT 10.0) Chrome/140.0","method":"GET","path":"/trap"}`,
+		`{"event":"security_trap_triggered","trapId":"decoy_crawler_labyrinth","ipHash":"aaaa1111bbbb2222","ipPrefix":"198.51.100.0/24","userAgent":"curl/8.7.1","method":"GET","path":"/trap/1"}`,
+	}, "\n")
+	rep, err := AnalyzeJSONL(context.Background(), strings.NewReader(raw), false)
+	if err != nil {
+		t.Fatalf("analyze camelCase logs: %v", err)
+	}
+	if rep.TotalRequests != 2 || rep.UniqueIPHashes != 1 || rep.UniquePrefixes != 1 {
+		t.Fatalf("unexpected camelCase report counts: %+v", rep)
+	}
+	if rep.ProbeCategoryCounts["decoy_crawler_labyrinth"] != 2 {
+		t.Fatalf("expected trapId mapped to ProbeCategoryCounts, got %+v", rep.ProbeCategoryCounts)
+	}
+}

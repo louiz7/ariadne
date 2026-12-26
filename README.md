@@ -13,23 +13,26 @@
 
 When bots, scrapers, or exploit scanners hit a website, they rarely show their real face. Instead, they hide behind thousands of rotating proxy IP addresses (often borrowed from everyday home routers or mobile phones) and pretend to be normal web browsers or well-known crawlers like Google or Meta. Looking at a single IP address almost never tells you who is actually behind the traffic.
 
-**Ariadne is a small, self-contained security research tool with three jobs:**
+**Ariadne is a small, self-contained security research tool with four jobs:**
 
-1. **`ariadne serve` — Observe & Fingerprint Bots Safely (The Sensor)**
-   - Hosts an invisible, synthetic HTML "maze" on a path that `/robots.txt` explicitly tells crawlers not to visit. Real people never see it, and legitimate search/social bots (Google, Bing, Meta, OpenAI, Anthropic, Apple) are politely turned away immediately.
+1. **`ariadne serve` — Observe, Fingerprint & Sink Bots Safely (The Sensor)**
+   - Hosts an invisible, synthetic HTML "maze" (plus optional decoy API endpoints with SHA-256 Proof-of-Work challenges, canary Bearer tokens, and a concurrency-capped micro-tarpit) on a path that `/robots.txt` explicitly tells crawlers not to visit. Real people never see it, and legitimate search/social bots (Google, Bing, Meta, OpenAI, Anthropic, Apple) are politely turned away immediately.
    - Aggressive bots that ignore the rules keep clicking through generated pages that take **zero disk space and zero database storage**.
    - While they crawl — or hunt for leaked password/API files — Ariadne silently records *how* their software connects (technical handshake patterns, header order, fake browser names, and any real server addresses accidentally leaked in proxy headers).
-   - **Privacy first:** Raw visitor IP addresses are not saved by default; only anonymized hashes and rough network ranges are stored.
+   - **Privacy first:** Raw visitor IP addresses are not saved by default; only anonymized hashes and rough network ranges (`/24` / `/48`) are stored.
 
 2. **`ariadne analyze` — Unmask Proxy Pools & Estimate Costs (The Analyzer)**
-   - Reads the recorded log and answers practical questions: *How big is this bot's proxy pool? Are they using home/mobile connections or cheap data-center servers? Roughly how much money is this crawl costing them?*
+   - Reads recorded JSONL telemetry (either Ariadne's own logs or generic structured trap logs piped via stdin) and answers practical questions: *How big is this bot's proxy pool? Are they using home/mobile connections or cheap data-center servers? Roughly how much money is this crawl costing them?*
    - Spots when two seemingly unrelated bots (for example, a fake "Meta crawler" and a rotating Windows Chrome scraper) share the exact same proxy addresses — proving both are run by the same operator.
    - Flags single servers pretending to be dozens of different browsers in a row (including outdated lists that still pretend to be 2010 Nokia phones).
 
 3. **`ariadne trace` — Trace Raw Server IPs Back Toward the Operator (The Passive Tracer)**
-   - Give it a server IP (such as a data-center scanner or an IP leaked inside a proxy header) and Ariadne automatically looks up **public, passive internet records** (routing registries, ownership records, pre-indexed open ports, and public SSL certificate logs) — **without ever sending a single packet back to the target**.
-   - Highlights proxy gateways, misconfigured subnets, and related domains belonging to the same infrastructure.
-   - **Built-in ethics stop:** If an IP belongs to a normal home internet or mobile carrier, deep lookups stop automatically so private households are never profiled.
+   - Give it one IP or a batch file of hundreds of IPs (`--file`) and Ariadne automatically queries **public, passive internet records** (routing registries, ownership records, pre-indexed open ports, live forward-DNS verification, passive mail/DNS records, SSL certificate logs, PeeringDB, and public corporate registries) — **without ever sending a single packet back to the target**.
+   - Automatically separates **live operator domains** from **stale cloud IP reuse** (so former cloud tenants are never misattributed), flags likely **compromised third-party servers**, and links separate hosting providers into **Cross-ASN clusters** using shared abuse contacts, niche upstream carriers, rare open port fingerprints, coordinated time bursts, and behavioral campaign hashes.
+   - **Built-in ethics stop:** If an IP belongs to a normal home internet or mobile carrier (excluding commercial VPN exits), deep lookups stop automatically so private households are never profiled.
+
+4. **`ariadne ui` — Monitor Runs & Findings Locally (The Embedded Dashboard)**
+   - Launches a clean, zero-dependency local web UI (`127.0.0.1:8787`) embedded directly inside the Go binary to start new passive trace runs, filter findings, inspect Cross-ASN clusters, and review compromised-host alerts.
 
 ---
 
@@ -70,11 +73,17 @@ When bots, scrapers, or exploit scanners hit a website, they rarely show their r
   - Hard global guardrails: `--ballast-minute-cap-mb` (default `60 MiB/min` ≈ `1 MiB/s`) **and** `--ballast-daily-cap-gb` (default `50 GiB/24h`), gracefully degrading to compact `~10 KiB` HTML when exhausted.
   - Never served to non-`GET` methods or `Sec-Fetch-Site: cross-site` requests.
 
+- **Optional Decoy API, SHA-256 Proof-of-Work, Canary Tokens & Micro-Tarpit (`internal/server/decoy.go`):**
+  - `--decoy-api` mounts synthetic endpoints under `<base-path>/api/*` (`openapi.json`, `auth/challenge`, `auth/token`) requiring an HMAC-signed SHA-256 Proof-of-Work (`--pow-difficulty`, default `4`, clamped `1..5`, 5-minute TTL) before issuing a synthetic decoy JWT.
+  - `--canary-token` / `ARIADNE_CANARY_TOKEN` (`>= 16` chars) performs constant-time SHA-256 verification on `Authorization: Bearer` headers and logs `action: "canary_tripped"`.
+  - `--tarpit` adds a short randomized delay (`150–650 ms`) strictly capped at `10` concurrent delayed requests process-wide (fails open above the cap to prevent self-DoS, aborts immediately on client disconnect).
+
 ### 4. Telemetry Schema & Privacy Defaults
 
 - Append-only JSONL (`0600` file mode, fail-closed `--log-max-mb` default `100 MiB`).
 - Raw client IPs and raw leaked IPs are **omitted by default** (`--store-raw-ip=false`).
 - Each event stores a keyed 16-hex HMAC-SHA256 `ip_hash` (`ARIADNE_IP_HASH_SALT`, or random per-process 32-byte salt), truncated network prefix (`ip_prefix`: IPv4 `/24`, IPv6 `/48`), `ja4`, `ja4h`, `bot_status`, `probe_category`, `spoof_signals`, `leaked_prefixes`, `response_bytes`, and `ballast_bytes`.
+- `ariadne analyze` ingests both native snake_case JSONL and generic camelCase structured trap logs (`ipHash`, `ipPrefix`, `userAgent`, `trapId`) from files or stdin (`--input -`).
 
 ### 5. Attribution Math, Verified-Bot Filtering & Passive Trace Pipeline
 
@@ -88,28 +97,34 @@ When bots, scrapers, or exploit scanners hit a website, they rarely show their r
   Zero API keys required; zero packets sent to target IPs; non-global/private/loopback IPs rejected fail-closed; all upstream HTTP responses capped at `512 KiB` and `8 s` timeout.
 
 ```text
-Public Unicast IP (Datacenter / Scanner / Leaked Header IP)
+Public Unicast IP (or Batch File: "<ip> [campaign_sig] [burst_minute_csv]")
    │
    ├─► Stage 1: Network & Ownership Coherency
-   │     • Team Cymru BGP DNS (announcing ASN, prefix country, ASN org country)
+   │     • Team Cymru BGP DNS + RIPEstat org fallback (ASN, prefix country, org country)
    │     • RIPEstat (prefix, authoritative abuse contact)
    │     • RDAP (registry org, netname, country, abuse emails, registration date)
-   │     └─► Flags geo_drift, multi_country_arbitrage (3+ countries),
-   │         freemail_abuse_contact (e.g. @gmail.com), & leased_subnet_candidate
+   │     └─► Flags geo_drift, multi_country_arbitrage (3+ countries), fresh_rdap_prefix (<18m),
+   │         freemail_abuse_contact (gmail/tuta/proton/atomicmail/...), abuse_proxy_service,
+   │         & leased_subnet_candidate
    │
-   ├─► Ethics Gate
+   ├─► Ethics Gate (with Commercial VPN Override)
+   │     • commercial VPN abuse contact (e.g. privadovpn/mullvad) ──► keep as datacenter
    │     • residential_isp / mobile ──► STOP (aggregate by ASN/pool only)
    │     • datacenter / proxy / leaked server ──► continue to Stage 2
    │
-   └─► Stage 2: Passive Infrastructure, Upstream & Corporate Pivoting (0 packets to target IP)
-         • Shodan InternetDB (pre-indexed ports, hostnames, proxy/vpn tags, CPEs)
-         • RIPEstat ASN Footprint (all announced prefixes + upstream transit providers)
-         • PeeringDB (official operator website, network type, peering policy)
-         • Public Corporate Registries: GLEIF LEI (free, no key) + optional UK Companies House
-           (via ARIADNE_COMPANIES_HOUSE_API_KEY for public officers/directors & PSCs)
-         • Passive rDNS + generic cloud/ISP zone filtering + crt.sh Certificate Transparency pivot
-         • Multi-IP ClusterTraces (--ips): links distinct ASNs via shared abuse email or RDAP netname family
-         └─► Flags tiny_isolated_asn & classifies: proxy_gateway_candidate | operator_infra_candidate | datacenter_host
+   └─► Stage 2: Recursive Passive OSINT & Cross-ASN Clustering (0 packets to target IP)
+         • Shodan InternetDB (pre-indexed ports, hostnames, proxy/vpn tags, CPEs, CVE count)
+         • Passive rDNS + Live Forward-DNS Verification (A/AAAA IP-reuse guard -> stale_dns_ip_reuse)
+         • Resilient CT Pivot: polite-throttled crt.sh + automatic SSLMate CertSpotter fallback
+         • Passive DomainIntel (MX, NS, SPF, _dmarc rua=mailto:, SaaS verification TXT)
+           on live-verified domains & custom non-hyperscaler abuse domains
+         • RIPEstat ASN Footprint (announced prefixes + upstream transit providers)
+         • PeeringDB (official operator website, policy -> flags peeringdb_absent on small ASNs)
+         • Public Corporate Registries: GLEIF LEI (strict subsidiary-noise filter) + optional UK Companies House
+         • Multi-IP ClusterTraces (--ips / --file): links distinct ASNs via 10 anchor types:
+           behavioral_campaign | port_tuple | temporal_burst (>=3 ASNs) | shared_upstream (non-Tier-1) |
+           abuse_email | dmarc_email | custom_ns | operator_domain (verified) | rdap_netname_prefix | asn
+         └─► Flags tiny_isolated_asn & compromised_host_candidate (live DNS + DB/admin ports or >=3 CVEs)
 ```
 
 ### 6. Observed Attack Vectors & Attribution Catalog
@@ -124,7 +139,9 @@ Public Unicast IP (Datacenter / Scanner / Leaked Header IP)
 | 6 | **Raw-IP Referer Fabrication** | Automated scans sending raw IPv4/IPv6 literals in the `Referer` header (e.g. `http://198.51.100.10/`) when hitting domain virtual hosts | `raw_ip_referer` anomaly flag in `ComputeJA4H` + passive `ExtractLeakedIPs` pivot | High-confidence non-human signal; combine with strict `Host` allowlisting at edge |
 | 7 | **GraphQL & OpenAPI Schema Reconnaissance** | Systematic permutations (`/graphql`, `/api/graphql`, `/graphql/api`, `/api/gql`, `/openapi.json`, `/swagger.json`, `/server-status`) from `l9scan`/`zgrab`/custom scanners | `api_graphql_recon` taxonomy + JA4/JA4H clustering across scanner campaigns | Keep internal schemas/debug endpoints off public listeners; verify edge `404` posture |
 | 8 | **Malformed HTTP & Broken-Regex Scraper Probes** | Empty request lines, raw header fragments (`Accept: */*`), or unescaped HTML snippets accidentally sent as URL paths by regex-based link extractors | Strict `ReadHeaderTimeout`, `MaxHeaderBytes`, `sanitizePath`, and fail-closed `400`/`404` handling | Enforce tight header/read timeouts at both reverse proxy and Go `http.Server` |
-| 9 | **Bulletproof / Leased-Subnet Multi-Country Arbitrage** | Scanner or proxy-fallback IPs spanning 3+ countries across BGP prefix, ASN org, and RDAP registry, using freemail (`@gmail.com`) abuse contacts or identical RDAP netname families across separate ASNs | `multi_country_arbitrage`, `freemail_abuse_contact`, and multi-IP **Cross-ASN Clustering** (`ariadne trace --ips`) linking separate ASNs via shared RDAP netname prefixes or abuse contacts | Cluster and block/report at the RDAP maintainer or prefix level instead of chasing individual IPs |
+| 9 | **Bulletproof / Leased-Subnet Multi-Country Arbitrage** | Scanner or proxy-fallback IPs spanning 3+ countries across BGP/RDAP, using privacy-mail (`@gmail.com`, `@tuta.com`, `@atomicmail.io`) or abuse-proxy (`@abuseradar.com`) contacts, no PeeringDB entry, and fresh RDAP prefixes | `multi_country_arbitrage`, `freemail_abuse_contact`, `abuse_proxy_service`, `peeringdb_absent`, `fresh_rdap_prefix`, `tiny_isolated_asn`, and **Cross-ASN Shared-Upstream Clustering** (`shared_upstream`) | Cluster and report at the ASN, RDAP maintainer, or upstream transit-carrier level |
+| 10 | **Multi-Hoster Cloned Fleets & Synchronized Bursts** | Separate datacenters with zero shared WHOIS/ASN exposing identical rare port tuples (e.g. `[1180]`, `[22,111,39001]`, `[22,8081,9100]`) or hitting simultaneously across 3+ ASNs within the same minute | **`port_tuple`**, **`temporal_burst`**, and **`behavioral_campaign`** cross-ASN clusters in `ClusterTraces` | Correlate fleet-wide infrastructure beyond single-hoster blocks |
+| 11 | **Cloud IP-Reuse & Compromised Third-Party Hosts** | Exploit scans originating from major clouds or SMEs where passive indexes still list a former tenant's domain (`stale_dns_ip_reuse`) or a live-verified SME host exposing DB/admin ports (`5432`, `3389`, `10250`) and unpatched CVEs | **Live Forward-DNS IP-Reuse Guard** (`hostname_checks`, `verified_domains`) + **`compromised_host_candidate`** + passive `DomainIntel` (`MX`/`NS`/`DMARC`) | Never misattribute stale cloud IPs; route clean courtesy notices to verified victims or cloud Trust & Safety |
 
 ### 7. Quickstart & CLI Reference
 
@@ -133,18 +150,22 @@ Public Unicast IP (Datacenter / Scanner / Leaked Header IP)
 go test -race ./...
 go build -o ariadne ./cmd/ariadne
 
-# 1) Start sensor behind reverse proxy (HTTP) or directly with native JA4 TLS capture (HTTPS)
+# 1) Start sensor (HTTP behind reverse proxy, or HTTPS with native JA4 TLS capture)
+#    Optional flags: --ballast --tarpit --decoy-api --canary-token ...
 ARIADNE_IP_HASH_SALT="$(openssl rand -hex 32)" \
 ./ariadne serve \
   --listen :443 \
   --tls-cert /path/to/fullchain.pem \
   --tls-key /path/to/privkey.pem \
+  --decoy-api \
+  --tarpit \
   --log capture.jsonl
 
-# 2) Analyze recorded telemetry (pool size, UA overlaps, carousels, passive /24 ASN, cost model)
+# 2) Analyze recorded telemetry (or pipe structured container trap logs via stdin)
 ./ariadne analyze --input capture.jsonl --enrich-asn
+cat trap-logs.jsonl | ./ariadne analyze --input - --enrich-asn
 
-# 3) Trace a single public IP or batch-cluster multiple IPs across ASNs passively
+# 3) Trace a single public IP or batch-cluster hundreds of IPs across ASNs passively
 #    (supports --file with optional '<ip> [campaign_sig] [burst_csv]' and --save for the UI)
 ./ariadne trace --ip 198.51.100.10
 ./ariadne trace --file ips.txt --concurrency 8 --save ./ariadne-runs --json
@@ -162,13 +183,14 @@ internal/fingerprint/ja4h.go      HTTP header-order fingerprint (JA4H), spoof si
 internal/labyrinth/generator.go   Stateless SHA-256 HTML maze + opt-in rate-capped ballast
 internal/osint/botverify.go       Verified crawler CIDRs + optional FCrDNS verifier
 internal/osint/bgp.go             Passive Team Cymru DNS ASN resolver + org classifier
-internal/osint/pool.go            Birthday-paradox pool estimator, UA overlaps, UA carousels, cost matrix
-internal/osint/trace.go           Multi-stage passive attribution tracer, forward-DNS IP-reuse guard & clustering
+internal/osint/pool.go            Birthday-paradox pool estimator, UA overlaps, UA carousels, cost matrix & log ingestion
+internal/osint/trace.go           Multi-stage passive attribution tracer, forward-DNS IP-reuse guard & 10-anchor clustering
 internal/osint/pivots.go          Recursive passive DNS intel (MX/NS/SPF/DMARC), CertSpotter CT fallback & port tuples
 internal/osint/corporate.go       ASN upstream/prefix footprint, PeeringDB, GLEIF LEI & UK Companies House pivot
 internal/ui/                      Minimal zero-dependency embedded local monitoring dashboard (`//go:embed`)
 internal/telemetry/logger.go      Privacy-preserving JSONL writer (HMAC hash + /24 /48 prefix + leaked prefixes)
-internal/server/server.go         Hardened net/http sensor with explicit proxy trust & caps
+internal/server/server.go         Hardened net/http sensor with explicit proxy trust & burst caps
+internal/server/decoy.go          SHA-256 PoW decoy API sink, constant-time canary token & bounded micro-tarpit
 ```
 
 ---

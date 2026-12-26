@@ -161,8 +161,8 @@ func AnalyzeJSONL(ctx context.Context, r io.Reader, enrichASN bool) (Report, err
 		if line == "" {
 			continue
 		}
-		var ev telemetry.Event
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		ev, ok := parseTelemetryLine(line)
+		if !ok {
 			continue
 		}
 		rep.TotalRequests++
@@ -257,6 +257,52 @@ func AnalyzeJSONL(ctx context.Context, r io.Reader, enrichASN bool) (Report, err
 		{Model: "Managed Web Unlocker / Scraping API", Unit: "$1.00-$5.00/1k req", LowUSD: round2(kReq * 1.00), HighUSD: round2(kReq * 5.00)},
 	}
 	return rep, nil
+}
+
+// parseTelemetryLine ingests both native Ariadne snake_case JSONL events and generic
+// structured trap-log lines (camelCase ipHash / ipPrefix / userAgent / trapId).
+func parseTelemetryLine(line string) (telemetry.Event, bool) {
+	// Skip non-JSON stdout prefixes if logs are piped directly from container runtimes.
+	if idx := strings.IndexByte(line, '{'); idx > 0 {
+		line = line[idx:]
+	}
+	if !strings.HasPrefix(line, "{") {
+		return telemetry.Event{}, false
+	}
+	var ev telemetry.Event
+	if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		return telemetry.Event{}, false
+	}
+	if ev.IPHash != "" || ev.Action != "" || ev.JA4 != "" {
+		return ev, true
+	}
+	var alt struct {
+		IPHash    string `json:"ipHash"`
+		IPPrefix  string `json:"ipPrefix"`
+		UserAgent string `json:"userAgent"`
+		TrapID    string `json:"trapId"`
+		Method    string `json:"method"`
+		Path      string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(line), &alt); err != nil {
+		return telemetry.Event{}, false
+	}
+	if alt.IPHash == "" && alt.TrapID == "" {
+		return telemetry.Event{}, false
+	}
+	ev.IPHash = alt.IPHash
+	ev.IPPrefix = alt.IPPrefix
+	ev.UserAgent = alt.UserAgent
+	if ev.Method == "" {
+		ev.Method = alt.Method
+	}
+	if ev.Path == "" {
+		ev.Path = alt.Path
+	}
+	if ev.ProbeCategory == "" && alt.TrapID != "" {
+		ev.ProbeCategory = alt.TrapID
+	}
+	return ev, true
 }
 
 func computeUAOverlaps(familyIPs map[string]map[string]struct{}) []UAOverlap {

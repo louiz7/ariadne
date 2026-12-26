@@ -35,6 +35,10 @@ type Config struct {
 	TrustedProxies   []netip.Prefix // explicit proxy CIDRs allowed to supply X-Forwarded-For
 	BurstPerIPPerMin int
 	EnableFCrDNS     bool
+	EnableTarpit     bool   // opt-in concurrency-capped micro-tarpit (150-650ms, max 10 concurrent)
+	EnableDecoyAPI   bool   // opt-in SHA-256 PoW decoy API endpoints under <base-path>/api/*
+	PoWDifficulty    int    // SHA-256 leading hex zeros for decoy PoW challenge (1..5, default 4)
+	CanaryToken      string // optional >=16-char canary Bearer token (constant-time check)
 	Labyrinth        labyrinth.Config
 }
 
@@ -45,12 +49,14 @@ type ipWindow struct {
 
 // Sensor wires together JA4/JA4H fingerprinting, verified-bot filtering, labyrinth rendering, and telemetry.
 type Sensor struct {
-	cfg       Config
-	gen       *labyrinth.Generator
-	verifier  *osint.BotVerifier
-	logger    *telemetry.Logger
-	mux       *http.ServeMux
-	nowFn     func() time.Time
+	cfg        Config
+	gen        *labyrinth.Generator
+	verifier   *osint.BotVerifier
+	logger     *telemetry.Logger
+	mux        *http.ServeMux
+	nowFn      func() time.Time
+	signingKey []byte
+	tarpitSem  chan struct{}
 
 	mu      sync.Mutex
 	windows map[netip.Addr]*ipWindow
@@ -68,13 +74,15 @@ func New(cfg Config, logger *telemetry.Logger) *Sensor {
 	cfg.Labyrinth.BasePath = cfg.BasePath
 
 	s := &Sensor{
-		cfg:      cfg,
-		gen:      labyrinth.NewGenerator(cfg.Labyrinth),
-		verifier: osint.NewDefaultBotVerifier(cfg.EnableFCrDNS),
-		logger:   logger,
-		mux:      http.NewServeMux(),
-		nowFn:    time.Now,
-		windows:  make(map[netip.Addr]*ipWindow),
+		cfg:        cfg,
+		gen:        labyrinth.NewGenerator(cfg.Labyrinth),
+		verifier:   osint.NewDefaultBotVerifier(cfg.EnableFCrDNS),
+		logger:     logger,
+		mux:        http.NewServeMux(),
+		nowFn:      time.Now,
+		signingKey: newRandomSecret(),
+		tarpitSem:  make(chan struct{}, maxConcurrentTarpit),
+		windows:    make(map[netip.Addr]*ipWindow),
 	}
 	s.mux.HandleFunc("/robots.txt", s.handleRobots)
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
@@ -252,6 +260,62 @@ func (s *Sensor) handleLabyrinth(w http.ResponseWriter, r *http.Request) {
 			ProbeCategory: probeCat,
 			SpoofSignals:  httpFP.SpoofSignals,
 			Action:        "rate_limited_429",
+		})
+		return
+	}
+
+	// Constant-time canary Bearer-token detection (alerts on stolen decoy key reuse).
+	if IsCanaryToken(extractBearer(r), s.cfg.CanaryToken) {
+		s.applyBoundedTarpit(r.Context())
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		body := []byte(`{"error":{"code":"ip_not_allowlisted","message":"Token requires allowlisted corporate egress IP."}}`)
+		n, _ := w.Write(body)
+		s.emit(clientIP, telemetry.Event{
+			Timestamp:      now,
+			Method:         r.Method,
+			Path:           truncatePath(r.URL.Path),
+			Status:         http.StatusForbidden,
+			ResponseByte:   n,
+			UserAgent:      truncateUA(r.UserAgent()),
+			JA4:            tlsInfo.JA4,
+			JA4H:           httpFP.JA4H,
+			TLSVersion:     tlsInfo.TLSVersion,
+			ALPN:           tlsInfo.ALPN,
+			ClaimedBot:     httpFP.ClaimedBot,
+			BotStatus:      string(botStatus),
+			ProbeCategory:  "canary_token",
+			LeakedPrefixes: leakedPrefixes,
+			LeakedRawIPs:   leakedRaw,
+			SpoofSignals:   httpFP.SpoofSignals,
+			Action:         "canary_tripped",
+		})
+		return
+	}
+
+	s.applyBoundedTarpit(r.Context())
+
+	// Optional SHA-256 Proof-of-Work decoy API sink under <base-path>/api/*
+	if s.cfg.EnableDecoyAPI && strings.HasPrefix(r.URL.Path, s.cfg.BasePath+"/api/") {
+		status, action, n := s.handleDecoyAPI(w, r, now)
+		s.emit(clientIP, telemetry.Event{
+			Timestamp:      now,
+			Method:         r.Method,
+			Path:           truncatePath(r.URL.Path),
+			Status:         status,
+			ResponseByte:   n,
+			UserAgent:      truncateUA(r.UserAgent()),
+			JA4:            tlsInfo.JA4,
+			JA4H:           httpFP.JA4H,
+			TLSVersion:     tlsInfo.TLSVersion,
+			ALPN:           tlsInfo.ALPN,
+			ClaimedBot:     httpFP.ClaimedBot,
+			BotStatus:      string(botStatus),
+			ProbeCategory:  probeCat,
+			LeakedPrefixes: leakedPrefixes,
+			LeakedRawIPs:   leakedRaw,
+			SpoofSignals:   httpFP.SpoofSignals,
+			Action:         action,
 		})
 		return
 	}
