@@ -1,0 +1,16 @@
+# Binaries & build outputs
+/ariadne
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Local telemetry & runtime artifacts (never commit real capture logs)
+*.jsonl
+*.db
+*.sqlite
+*.pem
+*.key
+*.crt
+.env
+.DS_Store
